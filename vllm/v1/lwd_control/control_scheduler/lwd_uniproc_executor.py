@@ -20,6 +20,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from vllm.v1.executor.lwd_carrier_harvest import lwd_harvest_output
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.outputs import AsyncModelRunnerOutput
 from vllm.v1.serial_utils import run_method
@@ -45,15 +46,13 @@ class LwdHostUniProcExecutor(UniProcExecutor):
         if kwargs is None:
             kwargs = {}
         if not non_block:
-            # Sync RPCs stay native: inline on the calling thread.
-            return super().collective_rpc(
-                method,
-                timeout=timeout,
-                args=args,
-                kwargs=kwargs,
-                non_block=False,
-                single_value=single_value,
-            )
+            # Sync RPCs stay inline on the calling thread.  Harvest the LWD
+            # DOWN metadata before returning, as the multiproc output path does.
+            result = run_method(self.driver_worker, method, args, kwargs)
+            lwd_harvest_output(self, result)
+            if isinstance(result, AsyncModelRunnerOutput):
+                result = result.get_output()
+            return result if single_value else [result]
 
         # Async path: run on the single background worker, never inline.
         # The native inline + already-done future silently degraded
@@ -74,6 +73,7 @@ class LwdHostUniProcExecutor(UniProcExecutor):
             # worker until its output is ready (ordering preserved), the
             # engine's harvest sees a plain ModelRunnerOutput as before.
             result = run_method(self.driver_worker, method, args, kwargs)
+            lwd_harvest_output(self, result)
             if isinstance(result, AsyncModelRunnerOutput):
                 result = result.get_output()
             return result if single_value else [result]
