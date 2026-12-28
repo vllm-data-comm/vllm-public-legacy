@@ -170,7 +170,9 @@ class _LwdStaticPlanEdgeRuntime(LwdEdgeRuntimeAdapter):
         self._engine._lwd_register_probe_cloud(connection)
         return connection
 
-    def start_control(self, connection: LwdDPConnection, request: Any) -> None:
+    def start_control(
+        self, connection: LwdDPConnection, request: Any, cloud_dp_size: int
+    ) -> None:
         from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import (
             LwdEdgeControlPlane,
         )
@@ -189,7 +191,7 @@ class _LwdStaticPlanEdgeRuntime(LwdEdgeRuntimeAdapter):
                 source_addr=lwd_ctrl_dp_source(connection.edge.addr),
             ),
             connection.connection_id,
-            len(request.dp_indices),
+            cloud_dp_size,
         )
 
     def _connection_id(self, connection_id: LwdConnectionKey) -> LwdConnectionId:
