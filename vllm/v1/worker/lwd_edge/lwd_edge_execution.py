@@ -47,15 +47,20 @@ class LwdEdgeWorkerProtocol(Protocol):
 
 
 def select_token_batch(logits: torch.Tensor, ranks: list[int]) -> list[int]:
-    """Batched rank→token lookup: one sort, one D2H sync for all rows.
-
-    logits [R,V] rows are sorted together;
-    sorted_idx[i, ranks[i]] is the token id at rank ranks[i] for row i.
-    Stable sorting preserves ascending token-ID order for equal logits.
-    """
-    _, sorted_idx = torch.sort(logits, dim=-1, descending=True, stable=True)
-    row = torch.arange(len(ranks), device=logits.device)
-    return sorted_idx[row, torch.tensor(ranks, device=logits.device)].tolist()
+    """Recover raw-rank rows and leave signed ordinals for grammar replay."""
+    if not ranks:
+        return []
+    codes = torch.tensor(ranks, device=logits.device)
+    selected = torch.full_like(codes, -1)
+    raw_rows = torch.nonzero(codes >= 0).squeeze(1)
+    if raw_rows.numel() > 0:
+        _, sorted_idx = torch.sort(
+            logits.index_select(0, raw_rows), dim=-1, descending=True, stable=True
+        )
+        selected[raw_rows] = sorted_idx.gather(
+            1, codes.index_select(0, raw_rows).unsqueeze(1)
+        ).squeeze(1)
+    return selected.tolist()
 
 
 class LwdEdgeExecutionMixin:
@@ -202,6 +207,27 @@ class LwdEdgeExecutionMixin:
         future = self.worker.comm_service.submit_send(request)
         pending = self._lwd_up_send_inflight.setdefault(request.connection, deque())
         pending.append((request.seqno, future))
+
+    def _lwd_skip_failed_down_recv(self, connection: ConnectionId, seqno: int) -> None:
+        """Abandon one failed DOWN receive seqno and release its slot lease.
+
+        The edge is the receiver for DOWN frames.  Skipping the seqno also
+        sends the UCT/UCP late ACK that lets the cloud reuse its sender slot;
+        without it a dropped DOWN frame permanently wedges the cloud sender
+        on that slot even though the affected request was aborted.
+        """
+        if not self._lwd_host_comm:
+            return
+        try:
+            self.worker.comm_service.skip_seqno(
+                LwdChannelType.DOWN, seqno, connection, op="recv"
+            )
+        except Exception:
+            lwd_logger.exception(
+                "[LWD] failed to release DOWN recv seqno=%s connection=%s",
+                seqno,
+                connection,
+            )
 
     def _lwd_raise_transfer_failure(
         self,
@@ -483,6 +509,7 @@ class LwdEdgeExecutionMixin:
         except Exception as exc:
             # Containment: the DOWN receive cannot be posted; the batch's
             # requests abort instead of the engine dying.
+            self._lwd_skip_failed_down_recv(connection, seqno)
             self._lwd_raise_transfer_failure(
                 connection, [seqno], exc, req_ids=list(batch_meta.req_ids)
             )
@@ -497,6 +524,7 @@ class LwdEdgeExecutionMixin:
             # Containment: the frame never arrived intact (link break or
             # transport error); the batch's requests abort instead of the
             # engine dying.
+            self._lwd_skip_failed_down_recv(connection, seqno)
             self._lwd_raise_transfer_failure(
                 connection, [seqno], exc, req_ids=list(batch_meta.req_ids)
             )

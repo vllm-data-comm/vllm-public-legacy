@@ -7,9 +7,9 @@
 ``data_plane_comm: host`` has no global comm domain: the edge and the cloud run
 as separate torch worlds, so link endpoints derive from identity alone --
 ``lwd_config.role``, ``instance_id`` and the per-connection ``LwdDPConnection``
-from ``lwd_config.connections`` (whose ``connection_id`` carries edge/cloud/dp
-and whose DPs carry addr/data_port; topology ranks are absent in host mode, and
-in edge_share the view spans every logical edge of the shared engine). No
+entries from ``lwd_config.initial_connections`` (whose ``connection_id``
+carries edge/cloud/dp and whose DPs carry addr/data_port; topology ranks are
+absent in host mode). Membership-admitted links are added after startup. No
 global ranks, no LwdParallelGroupsSpec, no world collectives.
 
 Link model:
@@ -24,10 +24,10 @@ Link model:
     full-duplex, so which side binds the handshake socket is independent of
     the data direction);
   * endpoint process within an instance: dp_rank == dp_idx and TP rank 0;
-  * warmup: only the edge waits for its links (``wait_ready``, budget
+  * warmup: only the edge waits for its initial links (``wait_ready``, budget
     HS_TIMEOUT_S + 5). The cloud starts before the edges, so it just reports
     the listener bound and adopts edges asynchronously; no cross-world barrier
-    exists to join.
+    exists to join. Membership-admitted links are added after startup.
 
 Block sizing comes from the topology (``deployment.data_plane_host``):
 ``up_buffer_size`` (None = derived per model by ``ucx_block_policy``) and
@@ -64,7 +64,6 @@ from vllm.v1.lwd_control.lwd_comm.lwd_data_plane_hooks import (
 from ..lwd_types import LwdChannelType
 from . import ucx_block_policy
 from .ucx_io import (
-    BLOCKS_PER_CHANNEL,
     LwdBaseUcxChannelIo,
     LwdBaseUcxChannelIoConfig,
 )
@@ -132,9 +131,13 @@ class LwdHostLinkPlan:
     device: str
     up_block_mb: int
     down_block_mb: int
+    up_buffer_count: int
+    down_buffer_count: int
     qos: LwdQosDataPlane
     sidecar: bool
-    backend: str = "uct"
+    recv_pairing_timeout_s: float = 60.0
+    seqno_gap_timeout_s: float = 5.0
+    backend: Literal["uct", "ucp"] = "uct"
 
 
 def lwd_data_plane_comm() -> str:
@@ -229,6 +232,29 @@ def _host_plane() -> LwdHostDataPlane:
     return host_plane
 
 
+def _resolve_buffer_counts(role: str) -> tuple[int, int]:
+    """(up_count, down_count) of THIS role: the yaml's
+    ``data_plane_host.up/down_buffer_count`` when set, else the role
+    default (edge UP 2 / cloud UP 4; DOWN 1 on both roles -- edge 1
+    serialized D2H against the wire and cost TPOT on long-input chunk
+    bursts; 2 restores the overlap, the cloud's 4 slots buy ACK-gating
+    headroom)."""
+    plane = _host_plane()
+    up_c = plane.up_buffer_count
+    if up_c is None:
+        up_c = 4 if role == "cloud" else 2
+    down_c = plane.down_buffer_count
+    if down_c is None:
+        down_c = 1
+    up_c, down_c = int(up_c), int(down_c)
+    if up_c < 1 or down_c < 1:
+        raise ValueError(
+            "[LWD] data_plane_host.up/down_buffer_count must be >= 1, got "
+            f"up={up_c} down={down_c}"
+        )
+    return up_c, down_c
+
+
 def _resolve_up_block_mb() -> int:
     """Both peers derive the same UP block from the same model config.
 
@@ -304,24 +330,6 @@ def _resolve_up_block_mb() -> int:
     return plan.up_block_mb
 
 
-# Per-rank host data-plane memory budget in MiB: an estimate above it fails
-# startup. 12 GiB covers the largest UP/DOWN block pair in use today.
-_HOST_MEM_BUDGET_MB = 12 * 1024
-
-
-def _host_memory_need_mb(channels: int, *, up_block_mb: int, down_block_mb: int) -> int:
-    """Host data-plane memory estimate: one pool per channel.
-
-    A send direction reuses its channel's pool as D2H staging, so pools =
-    channels; ``channels=2`` (UP/DOWN per connection) gives
-    BLOCKS_PER_CHANNEL * (up + down) per connection pair.
-    """
-    up_mb = int(up_block_mb)
-    down_mb = int(down_block_mb)
-    pairs = channels // 2
-    return pairs * BLOCKS_PER_CHANNEL * (up_mb + down_mb)
-
-
 def _ensure_cloud_listener(
     conn: LwdDPConnection, addr: str, port: int, backend: str = "uct"
 ) -> LwdUcxListener:
@@ -372,6 +380,7 @@ def _register_peer_restart(
         handler(connection, channel, op, drop_early_recv)
 
     io.on_peer_restart(on_restart)
+    io.on_broken(lambda _error: on_restart())
 
 
 def _teardown_cloud_dp(cloud_id: int, dp_idx: int, reason: str) -> None:
@@ -461,7 +470,7 @@ def lwd_init_host_channels() -> None:
     the edge owns every connection of its instance. In both cases only TP rank
     0 creates IO objects.
     """
-    global _UCX_CHANNELS_INITIALIZED
+    global _UCX_CHANNELS_INITIALIZED, _ALLOCATED_MB
     if _UCX_CHANNELS_INITIALIZED:
         return
     lwd_config = get_current_vllm_config().lwd_config
@@ -471,70 +480,55 @@ def lwd_init_host_channels() -> None:
     instance_id = lwd_config.instance_id
     # The LwdConfig view, not the per-instance topology view: in edge_share
     # the ONE shared edge engine must own every logical edge's connections,
-    # as the scheduler, control plane and queue consumers do. A per-instance
-    # view here would leave the other frontends' connections without IO and
-    # fail their submits with "no host send IO".
-    connections = lwd_config.connections
+    # as the scheduler, control plane and queue consumers do. Use the initial
+    # set so a plan-mode edge starts with no active pairs; its member runtime
+    # adds each link once the cloud is ready.
+    connections = lwd_config.initial_connections
     dynamic = lwd_config.topology.dynamic_membership
-    if not connections and not dynamic:
+    plan_edge = role == "edge" and lwd_config.topology.is_static_edge_share_plan
+    if not connections and not (dynamic or plan_edge):
         raise RuntimeError(
             f"[LWD] no DP connections for role={role} instance={instance_id}"
         )
     dp_rank, tp_rank = _my_dp_identity()
     up_block_mb = _resolve_up_block_mb()
     down_block_mb = _host_plane().down_buffer_size
+    up_count, down_count = _resolve_buffer_counts(role)
     # Sidecar deployment: a dedicated transport daemon owns the listeners and
     # engines ATTACH through the ctl socket ("daemon" mode of open_transport).
     _sidecar = _host_plane().deployment == "sidecar"
 
-    # Host memory budget gate: every link owns one pool of BLOCKS_PER_CHANNEL
-    # blocks (a send direction reuses its channel's pool as D2H staging, no
-    # extra arena), so need = links/2 * BLOCKS_PER_CHANNEL * (up + down).
-    #
     # A cloud engine owns exactly one DP (its own); ONE edge engine serves every
     # DP connection of its instance, so it holds them all no matter what its own
     # (always 0) DP index says. TP rank 0 is the endpoint process of each
-    # connection; the other TP ranks own no IO.
+    # connection; the other TP ranks own no IO. No startup memory
+    # estimate: links are established dynamically (the runtime path keeps a
+    # running total per link for the link-built log).
     local_conns = [
         conn
         for conn in connections
         if role == "edge" or conn.connection_id.dp_idx == dp_rank
     ]
     endpoint_conns = local_conns if tp_rank == 0 else []
-    links = 2 * len(endpoint_conns)
-    need_mb = _host_memory_need_mb(
-        links, up_block_mb=up_block_mb, down_block_mb=down_block_mb
-    )
-    limit_mb = _HOST_MEM_BUDGET_MB
-    if need_mb > limit_mb:
-        raise RuntimeError(
-            "host data plane memory budget exceeded: "
-            f"need={need_mb}MiB limit={limit_mb}MiB per rank "
-            f"(links={links}, pools={links}, blocks_per_channel={BLOCKS_PER_CHANNEL}, "
-            f"up_buffer_size={up_block_mb}, down_buffer_size={down_block_mb}); lower "
-            "the block sizes in the topology file"
-        )
-    lwd_logger.info(
-        "[LWD] host memory plan links=%d pools=%d need=%dMiB limit=%dMiB",
-        links,
-        links,
-        need_mb,
-        limit_mb,
-    )
 
     qos = _qos_data_plane()
+    host_plane = _host_plane()
     plan = LwdHostLinkPlan(
         role=role,
         device=get_current_vllm_config().device_config.device_type,
         up_block_mb=up_block_mb,
         down_block_mb=down_block_mb,
+        up_buffer_count=up_count,
+        down_buffer_count=down_count,
         qos=qos,
         sidecar=_sidecar,
-        backend=getattr(_host_plane(), "backend", "uct"),
+        recv_pairing_timeout_s=host_plane.recv_pairing_timeout_s,
+        seqno_gap_timeout_s=host_plane.seqno_gap_timeout_s,
+        backend=getattr(host_plane, "backend", "uct"),
     )
     listener_conns = endpoint_conns
     if dynamic and role == "cloud" and not listener_conns and tp_rank == 0:
-        local_dp = lwd_config.instance.dp[dp_rank]
+        local_dp = lwd_config.local_dp(dp_rank)
         cloud_name = lwd_config.instance.name
         assert cloud_name is not None
         listener_conns = [
@@ -561,6 +555,14 @@ def lwd_init_host_channels() -> None:
         )
         if conn in endpoint_conns:
             _build_connection_ios(conn, listener, plan)
+            # Seed the runtime budget accounting with what init ACTUALLY
+            # built, using the runtime path's per-pair formula (there is no
+            # startup estimate anymore; each dynamically added link later
+            # adds the same term through lwd_add_runtime_connection).
+            _ALLOCATED_MB += (
+                plan.up_buffer_count * plan.up_block_mb
+                + plan.down_buffer_count * plan.down_block_mb
+            )
     # Listeners bind at construction; accept loops start only after every
     # channel has registered its token (LwdUcxListener.register rejects
     # duplicates, so registration order does not matter). Daemon mode has
@@ -582,17 +584,22 @@ def lwd_init_host_channels() -> None:
         tp_rank,
         sorted(f"e{e}c{c}/{d}/{ch.value}/{op}" for e, c, d, ch, op in _UCX_IOS),
     )
-    if role == "edge" and (connections or not dynamic):
+    if role == "edge" and (connections or not (dynamic or plan_edge)):
         # Only the EDGE waits for its links (old-branch semantics: the
         # cloud starts before edges -- its listener is bound and each edge
         # is adopted asynchronously as it connects; blocking here would
         # deadlock a cloud-first deployment within the warmup timeout).
         lwd_warm_up_host_channels()
-    else:
+    elif role == "cloud":
         lwd_logger.info(
             "[LWD] host cloud listener ready; waiting for %d edge link(s) "
             "asynchronously",
             len(_UCX_IOS),
+        )
+    else:
+        lwd_logger.info(
+            "[LWD] host edge data plane initialized with no active links; "
+            "runtime membership will add them"
         )
     # Linked teardown (peer-restart line, phase 2): the edge engine's
     # liveness verdicts fire this hook. The cloud engine registers it too,
@@ -602,9 +609,8 @@ def lwd_init_host_channels() -> None:
     )
 
     register_cloud_restart_hook(_teardown_cloud_dp)
-    global _CACHED_PLAN, _ALLOCATED_MB
+    global _CACHED_PLAN
     _CACHED_PLAN = plan
-    _ALLOCATED_MB = need_mb
     # The runtime link addition (elastic scale-out, phase C): registering
     # here means the engine's notify can only ever reach an initialized
     # plane, in this process, on this device.
@@ -656,6 +662,8 @@ def _build_connection_ios(
                     device=plan.device,
                     up_block_mb=plan.up_block_mb,
                     down_block_mb=plan.down_block_mb,
+                    up_buffer_count=plan.up_buffer_count,
+                    down_buffer_count=plan.down_buffer_count,
                     host=addr,
                     port=port,
                     serve=serve,
@@ -675,6 +683,8 @@ def _build_connection_ios(
                     # device-derived-source mismatch warning.
                     dp_addr=conn.edge.addr,
                     submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
+                    recv_pairing_timeout_s=plan.recv_pairing_timeout_s,
+                    seqno_gap_timeout_s=plan.seqno_gap_timeout_s,
                 ),
             )
             # Dynamic cloud sessions are reset by PREPARE before ZMQ admission.
@@ -721,8 +731,8 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
     """The runtime half of ``lwd_init_host_channels`` (elastic scale-out):
     one connection's two UCX links, callable mid-run on the engine thread
     once the topology watch detected the addition. Refuses — never raises
-    — on an uninitialized plane, a missing data_port, a missing shared
-    listener (cloud), or a budget shortfall; a refusal keeps the
+    — on an uninitialized plane, a missing data_port, or a missing shared
+    listener (cloud); a refusal keeps the
     connection control-plane only (the engine retries on the next
     topology change). Idempotent: an already-built connection reports
     True.
@@ -771,17 +781,10 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
             )
             return False
     global _ALLOCATED_MB
-    pair_mb = BLOCKS_PER_CHANNEL * (plan.up_block_mb + plan.down_block_mb)
-    if _ALLOCATED_MB + pair_mb > _HOST_MEM_BUDGET_MB:
-        lwd_logger.error(
-            "[LWD] runtime link %s refused: the per-rank host budget would "
-            "reach %d MiB (limit %d); lower the block sizes in the "
-            "topology file",
-            conn.connection_id,
-            _ALLOCATED_MB + pair_mb,
-            _HOST_MEM_BUDGET_MB,
-        )
-        return False
+    pair_mb = (
+        plan.up_buffer_count * plan.up_block_mb
+        + plan.down_buffer_count * plan.down_block_mb
+    )
     try:
         _build_connection_ios(conn, listener, plan)
     except Exception:
@@ -791,14 +794,12 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
     # Rare success event (once per runtime connection): kept at error so
     # error-only deployments still see the data-plane build.
     lwd_logger.error(
-        "[LWD] runtime link built: connection %s -> %s:%s "
-        "(role=%s, host budget %d/%d MiB)",
+        "[LWD] runtime link built: connection %s -> %s:%s (role=%s, host total %d MiB)",
         conn.connection_id,
         conn.cloud.addr,
         conn.cloud.data_port,
         plan.role,
         _ALLOCATED_MB,
-        _HOST_MEM_BUDGET_MB,
     )
     return True
 
@@ -829,7 +830,10 @@ def lwd_remove_runtime_connection(connection: LwdConnectionId) -> bool:
     global _ALLOCATED_MB
     plan = _CACHED_PLAN
     if plan is not None:
-        pair_mb = BLOCKS_PER_CHANNEL * (plan.up_block_mb + plan.down_block_mb)
+        pair_mb = (
+            plan.up_buffer_count * plan.up_block_mb
+            + plan.down_buffer_count * plan.down_block_mb
+        )
         _ALLOCATED_MB = max(0, _ALLOCATED_MB - pair_mb)
     lwd_logger.info("[LWD] runtime connection removed: %s", connection)
     return True
@@ -969,6 +973,11 @@ def lwd_get_host_io(
 
 
 def lwd_destroy_host_channels(timeout: float = 2.0) -> None:
+    # Queue-held snapshots belong to the data-plane service, not the IO registry.
+    # Drain them before stopping the senders that own the remaining snapshots.
+    from ..lwd_data_plane import lwd_get_data_plane
+
+    lwd_get_data_plane().shutdown(timeout=timeout)
     global _UCX_CHANNELS_INITIALIZED
     for key, io in list(_UCX_IOS.items()):
         try:

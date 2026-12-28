@@ -14,10 +14,12 @@ drops payloads to an edge whose connection is gone, with an error log, and the
 plane never stops the engine on its own.
 """
 
+import queue
 import threading
 import time
 from abc import ABC, abstractmethod
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from queue import Empty as QueueEmpty
 from queue import SimpleQueue
@@ -135,6 +137,10 @@ class LwdControlPlaneSpec:
     `ParallelConfig.data_parallel_size` to 1."""
     config: LwdControlPlaneConfig = field(default_factory=LwdControlPlaneConfig)
     runner_kind: LwdRunnerKind = "v1"
+    mixed_structured_output: bool = False
+    config_hash: str = ""
+    """sha256 of this engine's model config.json, advertised in every
+    hello/accept so both sides can refuse a different model."""
     ctrl_tos: int | None = None
     """IP TOS byte of this plane's control links, derived from the
     topology's ``qos.ctrl_plane.dscp`` (``dscp << 2``) when the spec is
@@ -339,11 +345,30 @@ class LwdControlPlane(ABC):
         self._sender: LwdControlSender | None = None
         self._is_shut_down = False
         # IO thread only. Each peer has an independent bounded FIFO. A full
-        # FIFO applies backpressure through the shared inproc socket rather
-        # than dropping an already-accepted payload; inbound IO stays live.
+        # FIFO rejects only that peer's next payload; other peers continue to
+        # drain from the shared inproc socket and inbound IO stays live.
         self._num_dropped: dict[LwdPeer, int] = {}
+        self._num_overflow_dropped: dict[LwdPeer, int] = {}
         self._held: dict[LwdPeer, deque[bytes]] = {}
+        self._priority_held: dict[LwdPeer, deque[bytes]] = {}
+        self._async_outbound: queue.Queue[tuple[LwdPeer, bytes, bool]] = queue.Queue(
+            maxsize=spec.config.send_queue_max
+        )
+        self._liveness_tick: Callable[[], None] | None = None
         self._held_since: dict[LwdPeer, float] = {}
+
+    def send_async(
+        self, peer: LwdPeer, payload: bytes, *, liveness: bool = False
+    ) -> bool:
+        """Thread-safe bounded handoff; only the IO thread touches ZMQ."""
+        try:
+            self._async_outbound.put_nowait((peer, payload, liveness))
+            return True
+        except queue.Full:
+            return False
+
+    def set_liveness_tick(self, callback: Callable[[], None] | None) -> None:
+        self._liveness_tick = callback
 
     def start(self, listener: LwdControlListener) -> LwdControlSender:
         """Open the link on a new IO thread and return the outbound handle.
@@ -462,6 +487,7 @@ class LwdControlPlane(ABC):
             # dispatch wakes the engine, whose Python then competes with this
             # thread for the GIL one zmq call at a time, and a burst queued
             # during the poll would wait behind that.
+            self._drain_async_outbound()
             self._drain_outbound(transport, outbound)
             self._drain_inbound(transport)
             if self._stop.is_set():
@@ -472,6 +498,9 @@ class LwdControlPlane(ABC):
             # tick, so a role hook never runs behind the listener hook.
             assert self._listener is not None
             self._listener.on_tick()
+            tick = self._liveness_tick
+            if tick is not None:
+                tick()
             if lwd_observability.enabled:
                 lwd_observability.heartbeat("control_io", state="poll")
 
@@ -515,40 +544,69 @@ class LwdControlPlane(ABC):
         assert self._listener is not None
         self._listener.on_message(peer, payload)
 
+    def _drain_async_outbound(self) -> None:
+        while True:
+            try:
+                peer, payload, liveness = self._async_outbound.get_nowait()
+            except queue.Empty:
+                return
+            queues = self._priority_held if liveness else self._held
+            if len(queues.get(peer, ())) >= self.spec.config.send_queue_max:
+                self._note_overflow_drop(peer, liveness=liveness)
+                continue
+            queues.setdefault(peer, deque()).append(payload)
+
     def _drain_outbound(
         self, transport: LwdControlTransport, outbound: zmq.Socket
     ) -> None:
-        # Drain the inproc queue while peer FIFOs have room. Blocked peers
-        # retain their FIFOs; inbound traffic continues to be processed.
+        # Drain the shared inproc queue without letting one full peer FIFO
+        # head-of-line block every other peer. An item for a full FIFO is a
+        # bounded per-peer send failure: record and skip exactly that item,
+        # then continue receiving later peers' items.
         while True:
-            # Once any peer FIFO reaches its bound, leave further messages in
-            # the inproc PULL socket. This applies backpressure to senders
-            # instead of acknowledging a message here and silently dropping it
-            # later. Inbound traffic and already-held peers are still drained.
-            if any(
-                len(queue) >= self.spec.config.send_queue_max
-                for queue in self._held.values()
-            ):
-                break
             try:
                 peer_frame, payload = outbound.recv_multipart(zmq.NOBLOCK)
             except zmq.Again:
                 break
             peer = lwd_decode_peer(peer_frame)
+            if len(self._held.get(peer, ())) >= self.spec.config.send_queue_max:
+                self._note_overflow_drop(peer, liveness=False)
+                continue
             self._held.setdefault(peer, deque()).append(payload)
 
-        # Empty each peer FIFO in order. A full link keeps that peer's
-        # remaining payloads for the next iteration and only that peer's:
-        # the loop must never wait for new traffic to flush what is already
-        # queued, or a burst waits one poll tick per message.
-        for peer, queue in list(self._held.items()):
-            while queue:
-                if not self._deliver(transport, peer, queue[0]):
+        # Empty each peer FIFO in order, with liveness traffic first. A full
+        # link keeps only that peer's remaining payloads for the next
+        # iteration; every other peer is still attempted in this pass.
+        for peer, frames in list(self._priority_held.items()):
+            while frames:
+                if not self._deliver(transport, peer, frames[0]):
                     self._note_held(peer)
                     break
-                queue.popleft()
-            if not queue:
+                frames.popleft()
+            if not frames:
+                self._priority_held.pop(peer, None)
+        for peer, frames in list(self._held.items()):
+            while frames:
+                if not self._deliver(transport, peer, frames[0]):
+                    self._note_held(peer)
+                    break
+                frames.popleft()
+            if not frames:
                 self._release_held(peer)
+
+    def _note_overflow_drop(self, peer: LwdPeer, *, liveness: bool) -> None:
+        """Record one bounded-FIFO rejection without stopping the IO thread."""
+        num_dropped = self._num_overflow_dropped.get(peer, 0) + 1
+        self._num_overflow_dropped[peer] = num_dropped
+        if num_dropped == 1 or num_dropped % 1024 == 0:
+            lwd_logger.warning(
+                "[LWD][control-plane] %s: %s FIFO for %s is full; dropped "
+                "%d new payload(s) for this peer only",
+                self._label,
+                "liveness" if liveness else "business",
+                peer,
+                num_dropped,
+            )
 
     def _note_held(self, peer: LwdPeer) -> None:
         if peer not in self._held_since:
@@ -610,6 +668,8 @@ class LwdControlPlane(ABC):
     def _unregister_peer(self, peer: LwdPeer, reason: str) -> None:
         self._registered_peers.discard(peer)
         self._held.pop(peer, None)
+        self._priority_held.pop(peer, None)
+        self._num_overflow_dropped.pop(peer, None)
         self._held_since.pop(peer, None)
         lwd_logger.warning(
             "[LWD][control-plane] %s: peer %s down: %s", self._label, peer, reason
@@ -699,6 +759,8 @@ class LwdEdgeControlPlane(LwdControlPlane):
                     dp_size=cloud_dp_size,
                     session_id=self._session_id,
                     runner_kind=spec.runner_kind,
+                    mixed_structured_output=spec.mixed_structured_output,
+                    config_hash=spec.config_hash,
                 ),
                 spec.config.hello_retry_interval_s,
                 spec.runner_kind,
@@ -773,6 +835,14 @@ class LwdEdgeControlPlane(LwdControlPlane):
                 poller.unregister(link)
         if handshake is not None and handshake.cloud is not None:
             self._unregister_peer(handshake.cloud, "dynamic connection released")
+        lwd_logger.info(
+            "[LWD][control-plane] %s: pending link removed connection=%s "
+            "link_removed=%s registered=%s",
+            self._label,
+            connection_id,
+            index is not None,
+            handshake is not None and handshake.cloud is not None,
+        )
         if pending.done is not None:
             pending.done.set()
 
@@ -834,6 +904,8 @@ class LwdEdgeControlPlane(LwdControlPlane):
                 dp_size=pending.cloud_dp_size,
                 session_id=session_id,
                 runner_kind=self.spec.runner_kind,
+                mixed_structured_output=self.spec.mixed_structured_output,
+                config_hash=self.spec.config_hash,
             )
         return LwdLinkHello(
             link_version=LWD_DYNAMIC_LINK_PROTOCOL_VERSION,
@@ -843,11 +915,13 @@ class LwdEdgeControlPlane(LwdControlPlane):
             dp_size=pending.cloud_dp_size,
             session_id=session_id,
             runner_kind=self.spec.runner_kind,
+            config_hash=self.spec.config_hash,
             cloud_name=registration.cloud_name,
             edge_boot_id=registration.edge_boot_id,
             cloud_boot_id=registration.cloud_boot_id,
             descriptor_revision=registration.descriptor_revision,
             capability_digest=registration.capability_digest,
+            mixed_structured_output=self.spec.mixed_structured_output,
         )
 
     def _create_transport(self) -> LwdControlTransport:
@@ -1123,6 +1197,8 @@ class LwdCloudControlPlane(LwdControlPlane):
             spec.boot_id,
             spec.expected_edge_ids,
             spec.runner_kind,
+            spec.mixed_structured_output,
+            spec.config_hash,
         )
 
     def allow_edge(self, edge_id: int) -> None:

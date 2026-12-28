@@ -14,6 +14,8 @@ the arrived-row high watermark is retained for readmission.
 from __future__ import annotations
 
 import itertools
+import logging
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -50,6 +52,7 @@ from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
 from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
+    from vllm.outputs import RequestError
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.outputs import ModelRunnerOutput
 
@@ -81,6 +84,10 @@ class _LwdRefillPending(NamedTuple):
     prefix_nonce: int
 
 
+# Fallback when the engine has not wired ``lwd_refill_timeout_s``.
+_LWD_REFILL_TIMEOUT_S = 90.0
+
+
 class LwdCloudScheduler(LwdBaseScheduler):
     """Mix all decode requests with prefill windows whose rows have arrived."""
 
@@ -94,6 +101,7 @@ class LwdCloudScheduler(LwdBaseScheduler):
         )
         self._lwd_refill_gate: set[str] = set()
         self._lwd_refill_pending: dict[str, _LwdRefillPending] = {}
+        self._lwd_refill_deadlines: dict[str, float] = {}
         self._lwd_diag = LwdControlDiag()
         self._lwd_prefill_lookahead_tokens = (
             self.vllm_config.num_prefill_lookahead_tokens
@@ -269,6 +277,12 @@ class LwdCloudScheduler(LwdBaseScheduler):
         self._lwd_refill_pending[request.request_id] = _LwdRefillPending(
             hit_tokens, prefix_nonce
         )
+        deadlines = getattr(self, "_lwd_refill_deadlines", None)
+        if deadlines is not None:
+            timeout = getattr(self, "lwd_refill_timeout_s", _LWD_REFILL_TIMEOUT_S)
+            if not isinstance(timeout, (int, float)) or timeout <= 0:
+                timeout = _LWD_REFILL_TIMEOUT_S
+            deadlines[request.request_id] = time.monotonic() + timeout
         sender(request.request_id, start_row, floor, prefix_nonce)
 
     def lwd_refill_done(self, request_id: str, prefix_nonce: int = 0) -> None:
@@ -289,9 +303,14 @@ class LwdCloudScheduler(LwdBaseScheduler):
             return
         self._lwd_refill_pending.pop(request_id)
         self._lwd_refill_gate.discard(request_id)
+        deadlines = getattr(self, "_lwd_refill_deadlines", None)
+        if deadlines is not None:
+            deadlines.pop(request_id, None)
         self.lwd_prefix_hits[request_id] = pending.hit_tokens
         if request is not None:
-            request.lwd_resume_cap_tokens = pending.hit_tokens  # type: ignore[attr-defined]
+            request.lwd_resume_cap_tokens = (  # type: ignore[attr-defined]
+                pending.hit_tokens
+            )
 
     def _lwd_collect_prefill_windows(self, room: int) -> list[_LwdPrefillWindow]:
         windows: list[_LwdPrefillWindow] = []
@@ -359,7 +378,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
         total_windows = sum(window.num_rows for window in windows)
         request_ids = decode_ids + [window.request.request_id for window in windows]
         for window in windows:
-            window.request.lwd_window_cap = window.num_rows  # type: ignore[attr-defined]
+            window.request.lwd_window_cap = (  # type: ignore[attr-defined]
+                window.num_rows
+            )
         try:
             return self._lwd_schedule(
                 request_ids,
@@ -462,6 +483,12 @@ class LwdCloudScheduler(LwdBaseScheduler):
         edge_id, _ = parse_edge_id(request_id)
         lwd_config = self.vllm_config.lwd_config
         assert lwd_config is not None
+        if lwd_config.topology.dynamic_membership:
+            return LwdConnectionId(
+                edge_id,
+                lwd_config.instance.name,
+                self.vllm_config.parallel_config.data_parallel_index,
+            )
         return LwdConnectionId(
             edge_id,
             lwd_config.instance_id,
@@ -576,6 +603,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
                 self.lwd_recv_rows.pop(request_id, None)
                 self._lwd_refill_gate.discard(request_id)
                 self._lwd_refill_pending.pop(request_id, None)
+                deadlines = getattr(self, "_lwd_refill_deadlines", None)
+                if deadlines is not None:
+                    deadlines.pop(request_id, None)
                 self._lwd_dropped.discard(request_id)
 
     def _lwd_c2e_prefix_nonces(
@@ -592,6 +622,16 @@ class LwdCloudScheduler(LwdBaseScheduler):
     ) -> None:
         meta = self._lwd_carrier_to_meta(carrier)
         meta.num_accepted_tokens = [committed.get(rid, 0) for rid in meta.req_ids]
+        if lwd_logger.isEnabledFor(logging.DEBUG):
+            sampled = LwdControlDiag.step_token_ids(engine_core_outputs)
+            lwd_logger.debug(
+                "[LWD][replay-trace] cloud down_seqno=%d request_ids=%s "
+                "sampled=%s ranks=%s",
+                meta.down_seqno,
+                meta.req_ids,
+                [sampled.get(request_id, []) for request_id in meta.req_ids],
+                meta.top_id_ths,
+            )
         LwdControlDiag.cloud_step(self, meta, engine_core_outputs)
         finish_reasons = self._lwd_c2e_finish_reasons(meta.req_ids, engine_core_outputs)
         LwdControlDiag.trace_cloud_c2e_rows(
@@ -605,6 +645,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
             token_ids = LwdControlDiag.bypass_token_payload(
                 meta.req_ids, engine_core_outputs
             )
+        error_codes, error_messages = self._lwd_c2e_error_details(
+            meta.req_ids, engine_core_outputs
+        )
         self.pending_c2e.append(
             LwdC2eNotify(
                 hidden_num_elements=meta.hidden_num_elements,
@@ -612,6 +655,8 @@ class LwdCloudScheduler(LwdBaseScheduler):
                 num_accepted_tokens=meta.num_accepted_tokens,
                 req_ids=meta.req_ids,
                 finish_reasons=finish_reasons,
+                error_codes=error_codes,
+                error_messages=error_messages,
                 down_seqno=meta.down_seqno,
                 token_ids=token_ids,
                 prefix_nonces=self._lwd_c2e_prefix_nonces(meta.req_ids, nonce_snapshot),
@@ -632,6 +677,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
             rows_by_edge.setdefault(edge_id, {})[request_id] = token_ids
         for edge_rows in rows_by_edge.values():
             request_ids = list(edge_rows)
+            error_codes, error_messages = self._lwd_c2e_error_details(
+                request_ids, engine_core_outputs
+            )
             self.pending_c2e.append(
                 LwdC2eNotify(
                     hidden_num_elements=0,
@@ -641,6 +689,8 @@ class LwdCloudScheduler(LwdBaseScheduler):
                     finish_reasons=self._lwd_c2e_finish_reasons(
                         request_ids, engine_core_outputs
                     ),
+                    error_codes=error_codes,
+                    error_messages=error_messages,
                     down_seqno=-1,
                     token_ids=[edge_rows[request_id] for request_id in request_ids],
                     prefix_nonces=self._lwd_c2e_prefix_nonces(
@@ -684,3 +734,26 @@ class LwdCloudScheduler(LwdBaseScheduler):
             for request_id in outputs.finished_requests or ():
                 reasons.setdefault(request_id, int(FinishReason.ABORT))
         return [reasons.get(request_id, LWD_NOT_FINISHED) for request_id in request_ids]
+
+    @staticmethod
+    def _lwd_c2e_error_details(
+        request_ids: list[str], engine_core_outputs: dict[int, EngineCoreOutputs]
+    ) -> tuple[list[str], list[str]]:
+        """Per-request RequestError detail, aligned with `request_ids`.
+
+        The native output already separates error finishes (FinishReason.ERROR
+        with a RequestError) from cancellations; the C2E finish codes alone
+        lose the error's code and message, so they travel next to them.
+        """
+        details: dict[str, RequestError] = {}
+        for outputs in engine_core_outputs.values():
+            for out in outputs.outputs:
+                if out.error is not None:
+                    details.setdefault(out.request_id, out.error)
+        codes: list[str] = []
+        messages: list[str] = []
+        for request_id in request_ids:
+            error = details.get(request_id)
+            codes.append(error.code if error is not None else "")
+            messages.append(error.message if error is not None else "")
+        return codes, messages
