@@ -2861,8 +2861,20 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                             self._lwd_ledger.request_routes.get(request_id)
                             or self._lwd_ledger.retired_routes.get(request_id)
                             for request_id in notify.req_ids
-                        }
-                        if len(peers) != 1 or None in peers:
+                        } - {None}
+                        if not peers:
+                            # Teardown race: the connection was released and
+                            # its routes were wiped while this C2E batch was
+                            # still pending. The edge drops unknown rows, so
+                            # there is nothing left to deliver.
+                            lwd_logger.error(
+                                "[LWD] dropping C2E notify for released connection: "
+                                "reqs=%s",
+                                list(notify.req_ids),
+                            )
+                            contained_ids.extend(notify.req_ids)
+                            continue
+                        if len(peers) != 1:
                             raise RuntimeError(
                                 "C2E requests have no single known source"
                             )
