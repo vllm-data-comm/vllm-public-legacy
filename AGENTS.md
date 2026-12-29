@@ -8,6 +8,9 @@ LWD (Layerwise Disaggregated) 是基于 vLLM v1 引擎的边云分布式推理�
 
 注: `head_tail` / `embedding_only` 协同模式已不再支持.
 
+> [!IMPORTANT]
+> LWD（edge 与 cloud）只允许 NPU 平台启动。CUDA 平台在原有 worker 选择逻辑前 fail-fast（原逻辑保留，后续移除 guard 即可放开），其他非 NPU 平台会在 LWD engine 初始化前 fail-fast；仓库里的 GPU edge 代码仅作为历史实现保留，不是受支持的启动路径。
+
 ## 存量代码与整改
 
 - **老代码基线**: 远端分支 `prefill_only_chunked_prefill_mm`, 相对 main 约 50 文件 / +6.8k 行; 整改后逐步合入 main, 不直接沿用旧目录结构.

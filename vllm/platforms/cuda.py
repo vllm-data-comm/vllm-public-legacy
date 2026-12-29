@@ -327,6 +327,12 @@ class CudaPlatformBase(Platform):
 
         if parallel_config.worker_cls == "auto":
             lwd_config = vllm_config.lwd_config
+            if lwd_config is not None:
+                raise ValueError(
+                    "[LWD] only supports the NPU platform; CUDA is not supported"
+                )
+            # Keep the original worker selection so removing the guard above
+            # re-enables it when GPU LWD launches are allowed again.
             if lwd_config is not None and lwd_config.role == "edge":
                 parallel_config.worker_cls = (
                     "vllm.v1.worker.lwd_edge.lwd_edge_worker.LwdEdgeWorker"
