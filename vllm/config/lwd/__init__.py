@@ -9,6 +9,7 @@ from .coordination import LwdCoordinationConfig
 from .entry import LwdConfig
 from .logging import log_lwd_config
 from .topology import (
+    LWD_SCENE_DISPLAY_NAMES,
     LwdConnectionId,
     LwdDP,
     LwdDPConnection,
@@ -20,9 +21,11 @@ from .topology import (
     LwdTopologyUpdateRejected,
     diff_static_edge_share_plan,
     diff_topology,
+    display_lwd_scene,
 )
 
 __all__ = [
+    "LWD_SCENE_DISPLAY_NAMES",
     "LwdAPIConfig",
     "LwdConfig",
     "LwdConnectionId",
@@ -35,6 +38,7 @@ __all__ = [
     "LwdTopology",
     "LwdTopologyIncrement",
     "LwdTopologyUpdateRejected",
+    "display_lwd_scene",
     "diff_static_edge_share_plan",
     "diff_topology",
     "log_lwd_config",

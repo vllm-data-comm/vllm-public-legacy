@@ -103,7 +103,20 @@ def test_scene_change_is_rejected() -> None:
     new = _payload(1)
     new["deployment"]["scene"] = "lwd_cluster"
     new["edges"][0].pop("api")
-    assert "scene changed" in _rejected(_payload(1), new)
+    reason = _rejected(_payload(1), new)
+    assert "scene changed: iaas -> maas" in reason
+
+
+def test_scene_alias_spelling_is_not_a_scene_change() -> None:
+    new = _payload(1)
+    new["deployment"]["scene"] = "iaas"
+
+    verdict = diff_topology(
+        LwdTopology.from_dict(_payload(1)), LwdTopology.from_dict(new)
+    )
+
+    assert not isinstance(verdict, LwdTopologyUpdateRejected)
+    assert verdict.new_connections == ()
 
 
 def test_frozen_deployment_field_is_rejected() -> None:

@@ -189,7 +189,7 @@ class TestAttachSceneValidation:
 
     def test_host_comm_rejects_attach_outside_edge_share(self) -> None:
         for shape in (SHARED_CLOUD, LWD_CLUSTER):
-            with pytest.raises(ValueError, match="only valid for scene=edge_share"):
+            with pytest.raises(ValueError, match="only valid for scene=iaas"):
                 _lwd(
                     shape,
                     "edge",
@@ -201,7 +201,7 @@ class TestAttachSceneValidation:
     def test_decoupled_scene_rejects_attach_on_device_comm(self) -> None:
         # A shared engine exists only in edge_share; other scenes reject the
         # api block on the device plane as well.
-        with pytest.raises(ValueError, match="only valid for scene=edge_share"):
+        with pytest.raises(ValueError, match="only valid for scene=iaas"):
             _lwd(
                 SINGLE_PAIR,
                 "edge",

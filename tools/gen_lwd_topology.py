@@ -11,6 +11,10 @@ from typing import Any
 import yaml
 
 SCENES = ("edge_share", "lwd_cluster")
+# Standalone tool: keep these labels in sync with vllm/config/lwd/topology.py.
+_SCENE_DISPLAY_NAMES = {"edge_share": "iaas", "lwd_cluster": "maas"}
+_SCENE_ALIASES = {display: scene for scene, display in _SCENE_DISPLAY_NAMES.items()}
+_SCENE_CHOICES = (*SCENES, *_SCENE_ALIASES)
 
 
 def _instances(value: str) -> list[tuple[int, str]]:
@@ -37,7 +41,7 @@ def _edge_instances(scene: str, value: str, cloud_count: int) -> list[tuple[int,
     if scene == "edge_share":
         if "@" in value or "," in value:
             raise ValueError(
-                "edge_share requires one plain edge IP; edge IDs follow cloud IDs"
+                "iaas requires one plain edge IP; edge IDs follow cloud IDs"
             )
         address = str(ip_address(value.strip()))
         return [(identity, address) for identity in range(cloud_count)]
@@ -136,6 +140,7 @@ def build_topology(
     gateway_connect_timeout: float = 10.0,
 ) -> dict[str, Any]:
     """Allocate global ranks; host-local physical devices remain launch settings."""
+    scene = _SCENE_ALIASES.get(scene, scene)
     if scene not in SCENES:
         raise ValueError(f"Unknown scene: {scene}")
     if type(dp) is not int or dp < 1:
@@ -147,7 +152,7 @@ def build_topology(
     if not 1 <= api_rpc_port <= 65535:
         raise ValueError("The generated API RPC port must be within 1..65535")
     if scene == "edge_share" and "@" not in cloud_machines:
-        raise ValueError("edge_share requires --cloud-machines ID@IP entries")
+        raise ValueError("iaas requires --cloud-machines ID@IP entries")
     cloud_instances = _cloud_instances(cloud_machines, cloud_cards, dp)
     instances = _edge_instances(scene, edge_machines, len(cloud_instances))
     shared = scene == "edge_share"
@@ -243,10 +248,18 @@ def _validate(raw: dict[str, Any]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scene", required=True, choices=SCENES)
+    parser.add_argument(
+        "--scene",
+        required=True,
+        choices=_SCENE_CHOICES,
+        help=(
+            "Scene: iaas (edge_share) or maas (lwd_cluster); "
+            "all four names are accepted"
+        ),
+    )
     for name, help_text in (
         ("edge-machines", "Edge IPs; multiple instances require ID@IP per instance"),
-        ("cloud-machines", "Cloud IPs; edge_share requires ID@IP per instance"),
+        ("cloud-machines", "Cloud IPs; iaas requires ID@IP per instance"),
         ("cloud-cards", "Comma-separated ID:card_count for every cloud instance"),
     ):
         parser.add_argument(f"--{name}", required=True, help=help_text)
@@ -264,7 +277,7 @@ def main() -> None:
         "--api-rpc-port",
         type=int,
         default=8100,
-        help="edge_share: primary edge API registration port",
+        help="iaas: primary edge API registration port",
     )
     parser.add_argument("--enable-scramble", action="store_true")
     parser.add_argument(
@@ -276,23 +289,23 @@ def main() -> None:
     parser.add_argument(
         "--tenant-key-file",
         default="/run/secrets/edge-cloud-tenant-key",
-        help="lwd_cluster: tenant key file path on edge side",
+        help="maas: tenant key file path on edge side",
     )
     parser.add_argument(
         "--consumer-ids",
         default=None,
-        help="lwd_cluster: comma-separated consumer IDs, one per edge instance",
+        help="maas: comma-separated consumer IDs, one per edge instance",
     )
     parser.add_argument(
         "--connect-timeout",
         type=float,
         default=5.0,
-        help="lwd_cluster: edge->cloud coordination timeout (seconds)",
+        help="maas: edge->cloud coordination timeout (seconds)",
     )
     parser.add_argument(
         "--listen-host",
         default="0.0.0.0",
-        help="lwd_cluster: cloud DP coordination listen host",
+        help="maas: cloud DP coordination listen host",
     )
     parser.add_argument(
         "--gateway-url",

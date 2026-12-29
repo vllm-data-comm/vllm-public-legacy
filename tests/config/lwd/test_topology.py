@@ -5,7 +5,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from lwd_config_under_test import LwdConfig, LwdConnectionId, LwdTopology
+from lwd_config_under_test import (
+    LwdConfig,
+    LwdConnectionId,
+    LwdTopology,
+    display_lwd_scene,
+)
 from sample_topologies import PAYLOADS, topology_payload
 
 
@@ -137,6 +142,60 @@ def test_single_edge_lwd_cluster_is_the_degenerate_full_mesh_form() -> None:
     assert connection.connection_id == LwdConnectionId(0, 0, 0)
     # The cloud sees the same single connection from its own side.
     assert topology.connections("cloud", 0) == (connection,)
+
+
+@pytest.mark.parametrize(
+    ("configured", "internal", "display"),
+    [
+        ("edge_share", "edge_share", "iaas"),
+        ("iaas", "edge_share", "iaas"),
+        ("lwd_cluster", "lwd_cluster", "maas"),
+        ("maas", "lwd_cluster", "maas"),
+    ],
+)
+def test_scene_names_normalize_to_internal_value_and_display_label(
+    configured: str, internal: str, display: str
+) -> None:
+    raw = minimal_edge_share_payload()
+    raw["deployment"]["scene"] = configured
+    if internal == "lwd_cluster":
+        raw["edges"][0].pop("api")
+
+    topology = LwdTopology.from_dict(raw)
+
+    assert topology.deployment.scene == internal
+    assert display_lwd_scene(topology.deployment.scene) == display
+
+
+@pytest.mark.parametrize(
+    ("canonical", "alias"),
+    [("edge_share", "iaas"), ("lwd_cluster", "maas")],
+)
+def test_scene_alias_produces_the_same_digest_as_the_canonical_name(
+    canonical: str, alias: str
+) -> None:
+    canonical_raw = minimal_edge_share_payload()
+    canonical_raw["deployment"]["scene"] = canonical
+    alias_raw = minimal_edge_share_payload()
+    alias_raw["deployment"]["scene"] = alias
+    if canonical == "lwd_cluster":
+        canonical_raw["edges"][0].pop("api")
+        alias_raw["edges"][0].pop("api")
+
+    canonical_topology = LwdTopology.from_dict(canonical_raw)
+    alias_topology = LwdTopology.from_dict(alias_raw)
+
+    assert alias_topology.deployment.scene == canonical
+    assert alias_topology.digest == canonical_topology.digest
+    assert alias_topology.frontend_digest == canonical_topology.frontend_digest
+
+
+def test_unknown_scene_is_rejected_with_display_names() -> None:
+    raw = minimal_edge_share_payload()
+    raw["deployment"]["scene"] = "iaas_unknown"
+
+    with pytest.raises(ValueError, match="deployment.scene must be 'iaas' or 'maas'"):
+        LwdTopology.from_dict(raw)
 
 
 @pytest.mark.parametrize(
@@ -842,7 +901,7 @@ def test_api_bind_base_port_rejected_outside_edge_share() -> None:
     loud config error instead of silently ignoring it."""
     raw = topology_payload("s3_shared_cloud_2dp.yaml")
     raw["deployment"]["api_bind_base_port"] = 62000
-    with pytest.raises(ValueError, match="edge_share setting"):
+    with pytest.raises(ValueError, match="iaas setting"):
         LwdTopology.from_dict(raw)
 
 

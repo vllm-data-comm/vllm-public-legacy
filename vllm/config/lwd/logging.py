@@ -7,6 +7,7 @@ import logging
 from dataclasses import asdict
 
 from .entry import LwdConfig
+from .topology import display_lwd_scene
 
 
 def _qos_line(config: LwdConfig) -> str:
@@ -53,9 +54,13 @@ def log_lwd_config(logger: logging.Logger, config: LwdConfig) -> None:
     # host comm declares no ranks, so they are logged as None instead of
     # being derived.
     is_device = not config.topology.is_host_comm
+    lwd_snapshot = asdict(config)
+    lwd_snapshot["topology"]["deployment"]["scene"] = display_lwd_scene(
+        config.topology.deployment.scene
+    )
     snapshot = {
         "metadata_only": True,
-        "lwd_config": asdict(config),
+        "lwd_config": lwd_snapshot,
         "selected_instance": asdict(config.instance),
         "connections": [
             {

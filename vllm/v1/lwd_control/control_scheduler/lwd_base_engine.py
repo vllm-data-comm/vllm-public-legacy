@@ -22,6 +22,7 @@ from vllm.config.lwd import (
     LwdTopologyIncrement,
     LwdTopologyUpdateRejected,
     diff_topology,
+    display_lwd_scene,
 )
 from vllm.exceptions import VLLMValidationError
 from vllm.lwd_logger import lwd_logger
@@ -197,7 +198,7 @@ class LwdBaseEngineCore(EngineCoreProc):
             lwd_logger.info(
                 "[LWD] topology watch NOT started: role=%s scene=%s host_comm=%s",
                 self.lwd_config.role,
-                self.lwd_config.topology.deployment.scene,
+                display_lwd_scene(self.lwd_config.topology.deployment.scene),
                 self.lwd_config.topology.is_host_comm,
             )
 

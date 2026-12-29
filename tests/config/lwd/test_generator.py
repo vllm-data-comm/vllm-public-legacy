@@ -52,6 +52,54 @@ def test_explicit_card_counts_reproduce_original_payloads(
 
 
 @pytest.mark.parametrize(
+    ("configured", "canonical", "edges", "clouds", "cards"),
+    [
+        (
+            "iaas",
+            "edge_share",
+            "10.0.0.1",
+            "0@10.1.0.1,1@10.1.0.2",
+            "0:8,1:8",
+        ),
+        ("maas", "lwd_cluster", "10.0.0.1", "10.1.0.1", "0:8"),
+    ],
+)
+def test_scene_display_aliases_generate_the_canonical_yaml(
+    tmp_path: Path,
+    configured: str,
+    canonical: str,
+    edges: str,
+    clouds: str,
+    cards: str,
+) -> None:
+    alias_output = tmp_path / "alias.yaml"
+    canonical_output = tmp_path / "canonical.yaml"
+    for output, scene in ((alias_output, configured), (canonical_output, canonical)):
+        generate(
+            output,
+            scene=scene,
+            edge_machines=edges,
+            cloud_machines=clouds,
+            cloud_cards=cards,
+            dp="1",
+        ).check_returncode()
+
+    alias_raw = yaml.safe_load(alias_output.read_text())
+    assert alias_raw == yaml.safe_load(canonical_output.read_text())
+    assert alias_raw["deployment"]["scene"] == canonical
+
+
+def test_scene_help_uses_the_display_mapping() -> None:
+    result = subprocess.run(
+        [sys.executable, str(GENERATOR), "--help"], capture_output=True, text=True
+    )
+
+    assert result.returncode == 0
+    help_text = " ".join(result.stdout.split())
+    assert "iaas (edge_share) or maas (lwd_cluster)" in help_text
+
+
+@pytest.mark.parametrize(
     "scene,edges,clouds,cards",
     [
         ("lwd_cluster", "10.0.0.1", "10.1.0.1", "0:8"),

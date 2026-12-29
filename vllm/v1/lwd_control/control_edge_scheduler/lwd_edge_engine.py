@@ -398,8 +398,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # state apart from a stuck engine thread.
         if plan_mode:
             lwd_logger.info(
-                "[edge] static edge_share plan runtime active "
-                "(scene=edge_share data_plane_comm=host "
+                "[edge] static iaas plan runtime active "
+                "(scene=iaas data_plane_comm=host "
                 "data_plane_host.deployment=in_process); starts with zero "
                 "active pairs and the member runtime admits each cloud when ready"
             )

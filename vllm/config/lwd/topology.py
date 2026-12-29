@@ -30,6 +30,36 @@ LwdCount = Annotated[int, Field(strict=True, ge=1)]
 LwdPort = Annotated[int, Field(strict=True, ge=1, le=65535)]
 LwdString = Annotated[StrictStr, Field(pattern=r"\S")]
 LwdPositiveSeconds = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
+LwdScene = Literal["edge_share", "lwd_cluster"]
+# Runtime state and digests use the internal names; iaas/maas are public labels
+# and accepted as configuration aliases.
+LWD_SCENE_DISPLAY_NAMES: dict[str, str] = {
+    "edge_share": "iaas",
+    "lwd_cluster": "maas",
+}
+_LWD_SCENE_ALIASES: dict[str, str] = {
+    **{scene: scene for scene in LWD_SCENE_DISPLAY_NAMES},
+    **{display: scene for scene, display in LWD_SCENE_DISPLAY_NAMES.items()},
+}
+
+
+def _canonical_lwd_scene(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    canonical = _LWD_SCENE_ALIASES.get(value)
+    if canonical is None:
+        raise ValueError(
+            "[LWD] deployment.scene must be 'iaas' or 'maas' "
+            "(configuration also accepts 'edge_share' and 'lwd_cluster')"
+        )
+    return canonical
+
+
+def display_lwd_scene(scene: str) -> str:
+    """Return the outward-facing label of an internal deployment scene."""
+    return LWD_SCENE_DISPLAY_NAMES.get(scene, scene)
+
+
 # One progress bound for peer liveness and a posted data-plane receive: a peer
 # that neither produces control/business activity nor satisfies the pending
 # receive for this long is no longer considered to be making progress.
@@ -198,7 +228,7 @@ class LwdDiscovery:
 
 @dataclass(frozen=True, config=ConfigDict(extra="forbid"))
 class LwdDeployment:
-    scene: Literal["edge_share", "lwd_cluster"]
+    scene: LwdScene
     """Static layouts contain a complete inventory; dynamic layouts contain only
     the local instance and discover cloud endpoints before serving requests."""
     edges_num: Annotated[int, Field(strict=True, ge=0)] = 0
@@ -211,6 +241,11 @@ class LwdDeployment:
         LWD_API_BIND_BASE_PORT_DEFAULT
     )
 
+    @field_validator("scene", mode="before")
+    @classmethod
+    def normalize_scene(cls, value: Any) -> Any:
+        return _canonical_lwd_scene(value)
+
     @model_validator(mode="after")
     def validate_shape(self) -> "LwdDeployment":
         if (
@@ -218,8 +253,9 @@ class LwdDeployment:
             and self.api_bind_base_port != LWD_API_BIND_BASE_PORT_DEFAULT
         ):
             raise ValueError(
-                "[LWD] deployment.api_bind_base_port is an edge_share "
-                f"setting and must not be configured for scene={self.scene!r}"
+                "[LWD] deployment.api_bind_base_port is an iaas "
+                "setting and must not be configured for "
+                f"scene={display_lwd_scene(self.scene)!r}"
             )
         if self.dynamic_membership and (
             self.scene not in ("lwd_cluster", "edge_share")
@@ -231,7 +267,7 @@ class LwdDeployment:
         ):
             raise ValueError(
                 "[LWD] dynamic_membership requires host in_process "
-                "with scene=lwd_cluster or edge_share"
+                "with scene=maas or iaas"
             )
         if not self.dynamic_membership and (self.edges_num < 1 or self.clouds_num < 1):
             raise ValueError("[LWD] static deployment instance counts must be positive")
@@ -844,23 +880,23 @@ class LwdTopology:
         if not self.is_static_edge_share_plan:
             return
         if not any(edge.id == 0 for edge in self.edges):
-            raise ValueError("[LWD] static edge_share plan requires the primary edge 0")
+            raise ValueError("[LWD] static iaas plan requires the primary edge 0")
         if any(edge.id >= LWD_API_MAX_FRONTENDS for edge in self.edges):
             raise ValueError(
-                "[LWD] static edge_share plan edge ids must be below "
+                "[LWD] static iaas plan edge ids must be below "
                 f"LWD_API_MAX_FRONTENDS={LWD_API_MAX_FRONTENDS}"
             )
         for cloud in self.clouds:
             coordination = cloud.coordination
             if coordination is None or not coordination.enabled:
                 raise ValueError(
-                    "[LWD] static edge_share plan requires enabled coordination "
+                    "[LWD] static iaas plan requires enabled coordination "
                     f"on cloud {cloud.id}"
                 )
             for dp in cloud.dp:
                 if dp.coord_port is None:
                     raise ValueError(
-                        "[LWD] static edge_share host in_process requires "
+                        "[LWD] static iaas host in_process requires "
                         f"coord_port on cloud {cloud.id} dp {dp.dp_idx}"
                     )
 
@@ -1021,9 +1057,7 @@ class LwdTopology:
         edges = self.edges
         if self.deployment.scene == "edge_share":
             if len({(edge.dp[0].addr, edge.dp[0].ranks) for edge in edges}) != 1:
-                raise ValueError(
-                    "[LWD] edge_share instances must share edge ranks/address"
-                )
+                raise ValueError("[LWD] iaas instances must share edge ranks/address")
             edges = edges[:1]
         allocations = [edge.dp[0] for edge in edges]
         allocations.extend(dp for cloud in self.clouds for dp in cloud.dp)
@@ -1060,7 +1094,7 @@ class LwdTopology:
                     and len({dp.ctrl_port for dp in cloud_dps}) != 1
                 ):
                     raise ValueError(
-                        "[LWD] edge_share clouds on distinct addresses must use "
+                        "[LWD] iaas clouds on distinct addresses must use "
                         "the same ctrl_port per DP"
                     )
         coord_ports = [
@@ -1151,7 +1185,8 @@ class LwdTopology:
         if self.deployment.scene != "edge_share":
             raise ValueError(
                 "[LWD] edges[].api (rpc_port/attach) is only valid for "
-                f"scene=edge_share; got scene={self.deployment.scene!r}"
+                "scene=iaas; got scene="
+                f"{display_lwd_scene(self.deployment.scene)!r}"
             )
         owners: dict[str, int] = {}
         for edge in declaring:
@@ -1176,7 +1211,7 @@ class LwdTopology:
                 if edge.id != 0:
                     raise ValueError(
                         "[LWD] api.rpc_port must be declared by edge 0, the "
-                        "primary of the shared edge_share engine"
+                        "primary of the shared iaas engine"
                     )
                 owners[api.rpc_port] = edge.id
         for edge in declaring:
@@ -1197,9 +1232,7 @@ class LwdTopology:
         if shared_engine:
             primary = next((edge for edge in self.edges if edge.id == 0), None)
             if primary is None or primary.api is None or primary.api.rpc_port is None:
-                raise ValueError(
-                    "[LWD] edge_share requires edge 0 to declare api.rpc_port"
-                )
+                raise ValueError("[LWD] iaas requires edge 0 to declare api.rpc_port")
 
     def _validate_scene(self) -> None:
         """Validate logical instance shape, independently of physical host count."""
@@ -1215,15 +1248,13 @@ class LwdTopology:
             # clause below is the actual edge_share invariant; the count
             # itself is not, and every consumer is count-generic.
             if edge_count != cloud_count:
-                raise ValueError(
-                    "[LWD] edge_share requires equal edge/cloud instance IDs"
-                )
+                raise ValueError("[LWD] iaas requires equal edge/cloud instance IDs")
             if (
                 len(self.instance_links) != edge_count
                 or len({link.edge for link in self.instance_links}) != edge_count
                 or len({link.cloud for link in self.instance_links}) != cloud_count
             ):
-                raise ValueError("[LWD] edge_share requires one-to-one instance links")
+                raise ValueError("[LWD] iaas requires one-to-one instance links")
         else:
             # lwd_cluster is the one full-mesh family: the shape is derived
             # from the instance lists, not constrained by the scene label.
@@ -1480,8 +1511,9 @@ def diff_topology(
         return LwdTopologyIncrement((), (), (), new)
     if old.deployment.scene != new.deployment.scene:
         return LwdTopologyUpdateRejected(
-            f"scene changed: {old.deployment.scene} -> "
-            f"{new.deployment.scene}; restart the engine to change "
+            "scene changed: "
+            f"{display_lwd_scene(old.deployment.scene)} -> "
+            f"{display_lwd_scene(new.deployment.scene)}; restart the engine to change "
             "its plan"
         )
     frozen_old = _frozen_blocks(old)
@@ -1592,7 +1624,7 @@ def diff_static_edge_share_plan(
     """
     if not old.is_static_edge_share_plan or not new.is_static_edge_share_plan:
         return LwdTopologyUpdateRejected(
-            "plan membership requires static edge_share host in_process"
+            "plan membership requires static iaas host in_process"
         )
     if old.digest == new.digest:
         return LwdStaticEdgeSharePlanUpdate((), (), new)

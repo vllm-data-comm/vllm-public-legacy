@@ -59,6 +59,8 @@ def test_log_contains_complete_selected_config_without_reading_key_contents(
         identity,
     )
     topology = actual["topology"]
+    assert config.topology.deployment.scene == "lwd_cluster"
+    assert topology["deployment"]["scene"] == "maas"
     assert topology.pop("digest") == config.topology.digest
     assert topology.pop("frontend_digest") == config.topology.frontend_digest
     assert [(link["edge"], link["cloud"]) for link in topology["instance_links"]] == [
@@ -165,6 +167,20 @@ def test_log_shows_the_effective_host_qos(
         "[LWD][qos] comm=host data_plane traffic_class=138 (dscp=34 ecn=2) "
         "sl=4 | ctrl_plane dscp=48 (tos=192)"
     )
+
+
+def test_log_shows_iaas_for_edge_share(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _host_topology_file(tmp_path)
+    config = LwdConfig.from_dict({"path": str(path), "role": "edge", "instance_id": 1})
+    assert config.topology.deployment.scene == "edge_share"
+
+    with caplog.at_level(logging.INFO):
+        log_lwd_config(logging.getLogger("test.lwd-config"), config)
+
+    result = json.loads(caplog.records[-1].getMessage().split("resolved=", 1)[1])
+    assert result["lwd_config"]["topology"]["deployment"]["scene"] == "iaas"
 
 
 def test_log_shows_device_comm_as_unmarked(
