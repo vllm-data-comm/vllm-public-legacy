@@ -119,7 +119,6 @@ def _payload(instances: int) -> dict[str, Any]:
             "data_plane_comm": "host",
         },
         "feature_ctrl": {
-            "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [
@@ -171,7 +170,6 @@ def _cluster_payload(edges: int, clouds: int) -> dict[str, Any]:
             "data_plane_comm": "host",
         },
         "feature_ctrl": {
-            "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [
@@ -758,7 +756,6 @@ def _shared_cloud_write(path: Path, edges: int) -> None:
             "data_plane_comm": "host",
         },
         "feature_ctrl": {
-            "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [

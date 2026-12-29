@@ -48,7 +48,6 @@ def _payload(
             "clouds_num": len(clouds),
         },
         "feature_ctrl": {
-            "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": edges,
@@ -227,7 +226,7 @@ def host_cluster_payload(
             "data_plane_comm": "host",
             "data_plane_host": {"down_buffer_size": 32},
         },
-        "feature_ctrl": {"enable_early_recv": False},
+        "feature_ctrl": {},
         "edges": edges,
         "clouds": clouds,
         "instance_links": [
@@ -284,7 +283,7 @@ def edge_share_attach_payload(
             "data_plane_comm": "host",
             "data_plane_host": {"down_buffer_size": 32},
         },
-        "feature_ctrl": {"enable_early_recv": False},
+        "feature_ctrl": {},
         "edges": edges,
         "clouds": clouds,
         "instance_links": [

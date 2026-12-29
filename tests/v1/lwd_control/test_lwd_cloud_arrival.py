@@ -45,7 +45,6 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdRangeNotify,
     LwdRequestNotify,
 )
-from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
 from vllm.v1.request import RequestStatus
 
 
@@ -150,6 +149,13 @@ def _scheduler(request: _Request) -> LwdCloudScheduler:
         parallel_config=SimpleNamespace(data_parallel_index=0),
     )
     return scheduler
+
+
+def _lwd_test_carrier(
+    request_id: str = "p",
+) -> tuple[torch.Tensor, list[str], int, int]:
+    """Minimal harvested DOWN carrier for one request."""
+    return torch.tensor([0, 0, 1], dtype=torch.int32), [request_id], 1, 0
 
 
 def test_decode_requests_include_all_native_waiting_queues() -> None:
@@ -1010,11 +1016,10 @@ def test_update_c2e_preserves_nonce_after_finish_and_abort(
         return {0: SimpleNamespace(finished_requests={"p"}, outputs=[output])}
 
     monkeypatch.setattr(AsyncScheduler, "update_from_output", finish_and_delete)
-    monkeypatch.setattr(LwdControlDiag, "disable_down_enabled", lambda: True)
-    monkeypatch.setattr(LwdControlDiag, "disable_down_rows", lambda outputs: {"p": []})
 
     scheduler.update_from_output(
-        SchedulerOutput.make_empty(), SimpleNamespace(lwd_down_carriers=None)
+        SchedulerOutput.make_empty(),
+        SimpleNamespace(lwd_down_carriers=[_lwd_test_carrier()]),
     )
 
     assert scheduler.requests == {}
@@ -1054,11 +1059,10 @@ def test_update_c2e_carries_request_error_detail(
         return {0: SimpleNamespace(finished_requests={"p"}, outputs=[output])}
 
     monkeypatch.setattr(AsyncScheduler, "update_from_output", finish_with_error)
-    monkeypatch.setattr(LwdControlDiag, "disable_down_enabled", lambda: True)
-    monkeypatch.setattr(LwdControlDiag, "disable_down_rows", lambda outputs: {"p": []})
 
     scheduler.update_from_output(
-        SchedulerOutput.make_empty(), SimpleNamespace(lwd_down_carriers=None)
+        SchedulerOutput.make_empty(),
+        SimpleNamespace(lwd_down_carriers=[_lwd_test_carrier()]),
     )
 
     notify = scheduler.pending_c2e[0]

@@ -130,7 +130,6 @@ def _edge_config() -> LwdConfig:
                 "data_plane_comm": "host",
             },
             "feature_ctrl": {
-                "enable_early_recv": False,
                 "scramble": {
                     "enable": False,
                     "custom_factor": None,

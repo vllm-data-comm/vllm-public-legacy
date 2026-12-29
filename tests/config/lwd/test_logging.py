@@ -18,7 +18,6 @@ def test_log_contains_complete_selected_config_without_reading_key_contents(
 ) -> None:
     raw = topology_payload("s3_shared_cloud_1dp.yaml")
     raw["feature_ctrl"] = {
-        "enable_early_recv": True,
         "scramble": {
             "enable": True,
             "custom_factor": "biz-2024-q3",

@@ -34,7 +34,6 @@ def _payload(instances: int) -> dict[str, Any]:
             "data_plane_comm": "host",
         },
         "feature_ctrl": {
-            "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [
@@ -115,8 +114,8 @@ def test_frozen_deployment_field_is_rejected() -> None:
 
 def test_frozen_feature_ctrl_is_rejected() -> None:
     new = _payload(2)
-    new["feature_ctrl"]["enable_early_recv"] = True
-    assert "feature_ctrl.enable_early_recv" in _rejected(_payload(1), new)
+    new["feature_ctrl"]["mixed_structured_output"] = True
+    assert "feature_ctrl.mixed_structured_output" in _rejected(_payload(1), new)
 
 
 def test_qos_change_is_exempt_by_deployment_guarantee() -> None:
@@ -246,7 +245,6 @@ def _shared_cloud_payload(edges: int) -> dict[str, Any]:
             "data_plane_comm": "host",
         },
         "feature_ctrl": {
-            "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [

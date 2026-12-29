@@ -147,7 +147,7 @@ def _topology(
     return LwdTopology.from_dict(
         {
             "deployment": deployment,
-            "feature_ctrl": {"enable_early_recv": False},
+            "feature_ctrl": {},
             "edges": edge_entries,
             "clouds": cloud_entries,
             "instance_links": links,

@@ -145,13 +145,12 @@ class _LwdNegotiationWaiter:
 def _lwd_log_sent_to_edge(peer: LwdPeer, message: LwdCloudToEdgeMessage) -> None:
     """Full-payload log of one cloud->edge control-plane message once queued
     for the peer; pairs with the edge-side `[edge] c2e received` log. The
-    per-step c2e notify gets per-row detail (top tree / token payloads are
-    reduced to lengths to bound log volume)."""
+    per-step c2e notify gets per-row detail (top trees are reduced to
+    lengths to bound log volume)."""
     if isinstance(message, LwdC2eNotify):
         lwd_logger.debug(
             "[LWD][cloud] c2e sent to edge %s seqno=%d reqs=%d hidden_numel=%d "
-            "req_ids=%s accepted=%s finish=%s nonces=%s top_tree_lens=%s "
-            "token_lens=%s",
+            "req_ids=%s accepted=%s finish=%s nonces=%s top_tree_lens=%s",
             peer,
             message.down_seqno,
             len(message.req_ids),
@@ -161,7 +160,6 @@ def _lwd_log_sent_to_edge(peer: LwdPeer, message: LwdCloudToEdgeMessage) -> None
             message.finish_reasons,
             message.prefix_nonces,
             [len(top) for top in message.top_id_ths],
-            [len(tokens) for tokens in message.token_ids],
         )
     else:
         lwd_logger.debug(
@@ -422,6 +420,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # reservation, routing and coordinator state therefore have one owner:
         # the engine thread, same as the native scheduler and KV manager.
         self._lwd_connection_epochs: dict[LwdConnectionId, int] = {}
+        self._lwd_awaiting_edge_epoch: set[LwdConnectionId] = set()
         self._lwd_negotiation_timeout_s = (
             coordination.prefix_negotiation_timeout_s
             if coordination is not None
@@ -571,6 +570,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         else:
             self._lwd_ledger.failed_connections.discard(connection)
         self._lwd_seen_connections.add(connection)
+        awaiting = getattr(self, "_lwd_awaiting_edge_epoch", None)
+        if awaiting is None:
+            awaiting = self._lwd_awaiting_edge_epoch = set()
+        awaiting.add(connection)
         self._lwd_edges.add(peer)
         # A (re)registered edge is a NEW process incarnation: its seqno
         # streams restart from zero, so the connection's old-incarnation
@@ -601,6 +604,70 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             peer,
             cloud_params,
         )
+
+    def _lwd_adopt_edge_owner_epoch(
+        self,
+        connection: LwdConnectionId,
+        owner_epoch: int,
+        request_ids: Iterable[str],
+    ) -> bool:
+        """Calibrate the connection epoch from the first Range after registration.
+
+        Each edge registration can produce a different number of cloud-side
+        restarts (for example, an old pending control link registers just before
+        an in-progress release removes it, then the replacement link registers
+        again).  The edge's Range is the first place its local owner epoch is
+        observable.  Adopt that value only when its request generation belongs
+        to the latest registration; stale Range traffic must still be rejected.
+        """
+        awaiting = getattr(self, "_lwd_awaiting_edge_epoch", None)
+        if not awaiting or connection not in awaiting:
+            return False
+        current = self._lwd_connection_epochs.get(connection, 0)
+        if owner_epoch == current:
+            awaiting.discard(connection)
+            return True
+        request_ids = tuple(request_ids)
+        if not request_ids:
+            return False
+        ledger = self._lwd_ledger
+        affected = {
+            request_id
+            for request_id, peer in ledger.request_routes.items()
+            if self._lwd_connection_of(peer) == connection
+            and ledger.request_epochs.get(request_id) == current
+            and request_id not in ledger.retired_req_ids
+        }
+        if not affected.issuperset(request_ids):
+            return False
+        self._lwd_connection_epochs[connection] = owner_epoch
+        awaiting.discard(connection)
+        lwd_logger.warning(
+            "[LWD][cloud] adopted edge owner epoch conn=%s cloud_epoch=%d "
+            "edge_epoch=%d from latest edge registration",
+            connection,
+            current,
+            owner_epoch,
+        )
+        for request_id in affected:
+            ledger.request_epochs[request_id] = owner_epoch
+            deadline = self._lwd_request_deadlines.get(request_id)
+            if deadline is not None and deadline[2] == current:
+                self._lwd_request_deadlines[request_id] = (
+                    deadline[0],
+                    deadline[1],
+                    owner_epoch,
+                )
+        for request_id, waiter in tuple(self._lwd_negotiation_waiters.items()):
+            if (
+                request_id in affected
+                and waiter.connection == connection
+                and waiter.owner_epoch == current
+            ):
+                self._lwd_start_negotiation_waiter(request_id, waiter.prefix_nonce)
+        if not self._lwd_sync_connection_owner_epoch(connection):
+            self._lwd_ledger.failed_connections.add(connection)
+        return True
 
     def _lwd_send_until_queued(
         self,
@@ -1294,6 +1361,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_cancel_connection_negotiations(connection)
         self._lwd_up_recovery.forget(connection)
         self._lwd_connection_epochs.pop(connection, None)
+        awaiting = getattr(self, "_lwd_awaiting_edge_epoch", None)
+        if awaiting is not None:
+            awaiting.discard(connection)
         self._lwd_down_metadata.pop(connection, None)
         self._lwd_down_metadata_times.pop(connection, None)
         self._lwd_discarded_seqnos.pop(connection, None)
@@ -1390,14 +1460,25 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 self._lwd_send_error_c2e(peer, msg.request_id, msg.prefix_nonce)
             return
         if isinstance(msg, LwdRangeNotify):
-            if msg.owner_epoch != self._lwd_connection_epochs.get(connection_id, 0):
-                lwd_logger.error(
-                    "[LWD][cloud] ignore old-epoch Range conn=%s seqno=%d epoch=%d",
-                    connection_id,
-                    msg.seqno,
-                    msg.owner_epoch,
-                )
-                return
+            current_epoch = self._lwd_connection_epochs.get(connection_id, 0)
+            if msg.owner_epoch != current_epoch:
+                request_ids = [
+                    wrap_req_id(peer.instance_id, item.request_id) for item in msg.items
+                ]
+                if not self._lwd_adopt_edge_owner_epoch(
+                    connection_id, msg.owner_epoch, request_ids
+                ):
+                    lwd_logger.error(
+                        "[LWD][cloud] ignore old-epoch Range conn=%s seqno=%d epoch=%d",
+                        connection_id,
+                        msg.seqno,
+                        msg.owner_epoch,
+                    )
+                    return
+            else:
+                awaiting = getattr(self, "_lwd_awaiting_edge_epoch", None)
+                if awaiting is not None:
+                    awaiting.discard(connection_id)
             lwd_observability.count(connection_id, "UP", "RANGE_RECEIVED")
         if connection_id in self._lwd_ledger.failed_connections:
             if isinstance(msg, LwdRequestNotify):
@@ -2823,20 +2904,22 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                                 oldest = next(iter(ledger))
                                 ledger.pop(oldest, None)
                                 times.pop(oldest, None)
-                        drop_notify = False
-                        for key in tuple(self._lwd_deferred_down_errors):
-                            if key[0] != connection or key[1] != notify.down_seqno:
+                            drop_notify = False
+                            for key in tuple(self._lwd_deferred_down_errors):
+                                if key[0] != connection or key[1] != notify.down_seqno:
+                                    continue
+                                self._lwd_deferred_down_errors.pop(key, None)
+                                if key[2] != self._lwd_connection_epochs.get(
+                                    connection, 0
+                                ):
+                                    continue
+                                ledger.pop(notify.down_seqno, None)
+                                times.pop(notify.down_seqno, None)
+                                self._lwd_abort_down_notify(peer, restored, key[2])
+                                contained_ids.extend(notify.req_ids)
+                                drop_notify = True
+                            if drop_notify:
                                 continue
-                            self._lwd_deferred_down_errors.pop(key, None)
-                            if key[2] != self._lwd_connection_epochs.get(connection, 0):
-                                continue
-                            ledger.pop(notify.down_seqno, None)
-                            times.pop(notify.down_seqno, None)
-                            self._lwd_abort_down_notify(peer, restored, key[2])
-                            contained_ids.extend(notify.req_ids)
-                            drop_notify = True
-                        if drop_notify:
-                            continue
                         if not self._lwd_send_until_queued(peer, restored):
                             raise RuntimeError("C2E outbound queue unavailable")
                         # Finished routes stay pinned until every pending C2E has

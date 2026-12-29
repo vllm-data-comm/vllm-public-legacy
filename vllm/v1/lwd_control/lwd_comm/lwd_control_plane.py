@@ -31,6 +31,7 @@ import zmq
 from vllm.config.lwd.topology import LwdConnectionId, LwdControlPlaneConfig
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_control.lwd_comm.lwd_handshake import (
+    LWD_SESSION_REVOKED_REASON,
     LwdCloudHandshake,
     LwdCloudHandshakeDecision,
     LwdEdgeHandshake,
@@ -314,6 +315,7 @@ class _LwdPendingLink:
     cloud_dp_size: int
     done: threading.Event | None
     registration: LwdLinkRegistration | None = None
+    on_session_revoked: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -334,7 +336,10 @@ class LwdControlPlane(ABC):
     def __init__(self, spec: LwdControlPlaneSpec, endpoint: str) -> None:
         self.spec = spec
         self.endpoint = endpoint
-        self._label = f"{self._ROLE}{spec.instance_id} dp{spec.dp_rank}/{spec.dp_size}"
+        self._label = (
+            f"role={self._ROLE} instance={spec.instance_id} "
+            f"dp{spec.dp_rank}/{spec.dp_size}"
+        )
         self._ctx = zmq.Context()
         self._registered_peers = _LwdRegisteredPeers()
         self._opened = threading.Event()
@@ -507,7 +512,10 @@ class LwdControlPlane(ABC):
     def _drain_inbound(self, transport: LwdControlTransport) -> None:
         for frame in transport.recv_all():
             if frame.kind is LwdFrameKind.LINK:
-                self._handle_link_frame(transport, frame.identity, frame.body)
+                identity = (
+                    frame.identity if frame.link is None else str(frame.link).encode()
+                )
+                self._handle_link_frame(transport, identity, frame.body)
             else:
                 self._handle_payload(frame.identity, frame.body, frame.link)
             if self._stop.is_set():
@@ -776,6 +784,8 @@ class LwdEdgeControlPlane(LwdControlPlane):
         self._pending_links: SimpleQueue[_LwdPendingLink | _LwdPendingRemoval] = (
             SimpleQueue()
         )
+        self._session_revoked_callbacks: dict[LwdConnectionId, Callable[[], None]] = {}
+        self._revoked_links: set[LwdConnectionId] = set()
 
     def add_link(
         self,
@@ -785,6 +795,7 @@ class LwdEdgeControlPlane(LwdControlPlane):
         *,
         done: threading.Event | None = None,
         registration: LwdLinkRegistration | None = None,
+        on_session_revoked: Callable[[], None] | None = None,
     ) -> None:
         """Queue one cloud link for the IO thread to open at the next poll gap."""
         if not endpoint or cloud_dp_size < 1:
@@ -795,7 +806,14 @@ class LwdEdgeControlPlane(LwdControlPlane):
         if isinstance(connection_id.edge_id, str) != (registration is not None):
             raise ValueError("[LWD] dynamic links require exactly one PREPARE session")
         self._pending_links.put(
-            _LwdPendingLink(endpoint, connection_id, cloud_dp_size, done, registration)
+            _LwdPendingLink(
+                endpoint,
+                connection_id,
+                cloud_dp_size,
+                done,
+                registration,
+                on_session_revoked,
+            )
         )
 
     def remove_link(
@@ -826,6 +844,8 @@ class LwdEdgeControlPlane(LwdControlPlane):
         connection_id = pending.connection_id
         index = self._link_indices.pop(connection_id, None)
         handshake = self._handshakes.pop(connection_id, None)
+        self._session_revoked_callbacks.pop(connection_id, None)
+        self._revoked_links.discard(connection_id)
         if index is not None:
             ids = list(self._connection_ids)
             ids[index] = None
@@ -878,6 +898,11 @@ class LwdEdgeControlPlane(LwdControlPlane):
         self._endpoints = (*self._endpoints, pending.endpoint)
         self._connection_ids = (*self._connection_ids, pending.connection_id)
         self._link_indices[pending.connection_id] = index
+        if pending.on_session_revoked is not None:
+            self._session_revoked_callbacks[pending.connection_id] = (
+                pending.on_session_revoked
+            )
+        self._revoked_links.discard(pending.connection_id)
         self._handshakes[pending.connection_id] = LwdEdgeHandshake(
             self._pending_hello(pending, session_id),
             self.spec.config.hello_retry_interval_s,
@@ -1053,23 +1078,36 @@ class LwdEdgeControlPlane(LwdControlPlane):
     ) -> None:
         # A reply names the dp_rank it answers; only that link's handshake
         # consumes it. Other shapes fall through to every handshake, which
-        # rejects them and fails the plane.
-        if isinstance(msg, LwdLinkAccept):
+        # rejects them and fails the plane. Rejects use their stable link slot
+        # because they do not carry the Cloud/DP identity.
+        if isinstance(msg, LwdLinkReject) and identity is not None:
+            try:
+                connection_id = self._connection_ids[int(identity)]
+            except (ValueError, IndexError):
+                consumers = []
+            else:
+                consumers = (
+                    [(connection_id, self._handshakes[connection_id])]
+                    if connection_id is not None and connection_id in self._handshakes
+                    else []
+                )
+        else:
             consumers = [
-                handshake
+                (connection_id, handshake)
                 for connection_id, handshake in self._handshakes.items()
-                if (connection_id.cloud_id, connection_id.dp_idx)
+                if not isinstance(msg, LwdLinkAccept)
+                or (connection_id.cloud_id, connection_id.dp_idx)
                 == (msg.instance_id, msg.dp_rank)
             ]
-            if not consumers:
-                consumers = list(self._handshakes.values())
-        else:
-            consumers = list(self._handshakes.values())
-        for handshake in consumers:
+            if not consumers and isinstance(msg, LwdLinkAccept):
+                consumers = list(self._handshakes.items())
+        for connection_id, handshake in consumers:
             try:
                 handshake.on_reply(msg)
             except LwdHandshakeError as e:
                 if handshake.completed:
+                    if self._revoke_rejected_session(connection_id, msg):
+                        return
                     lwd_logger.error(
                         "[LWD][control-plane] %s: ignored link message after the "
                         "handshake: %s",
@@ -1087,6 +1125,39 @@ class LwdEdgeControlPlane(LwdControlPlane):
             self._register_settled_peers(msg.boot_id)
         if all(h.completed for h in self._handshakes.values()):
             self._settled.set()
+
+    def _revoke_rejected_session(
+        self, connection_id: LwdConnectionId, msg: LwdLinkMessage
+    ) -> bool:
+        if (
+            not isinstance(msg, LwdLinkReject)
+            or msg.reason != LWD_SESSION_REVOKED_REASON
+        ):
+            return False
+        callback = self._session_revoked_callbacks.get(connection_id)
+        if callback is None:
+            return False
+        if connection_id in self._revoked_links:
+            return True
+        self._revoked_links.add(connection_id)
+        cloud = self._handshakes[connection_id].cloud
+        if cloud is not None:
+            self._unregister_peer(cloud, "cloud revoked the PREPARE session")
+        lwd_logger.info(
+            "[LWD][control-plane] %s: cloud revoked session for %s; "
+            "stopping HELLO retries and invalidating the connection",
+            self._label,
+            connection_id,
+        )
+        try:
+            callback()
+        except Exception:
+            lwd_logger.exception(
+                "[LWD][control-plane] %s: session revocation callback failed for %s",
+                self._label,
+                connection_id,
+            )
+        return True
 
     def _register_settled_peers(self, boot_id: str) -> None:
         for handshake in self._handshakes.values():
@@ -1152,13 +1223,12 @@ class LwdEdgeControlPlane(LwdControlPlane):
 
     def _on_tick(self, transport: LwdControlTransport, now: float) -> None:
         for connection_id, handshake in self._handshakes.items():
-            # The periodic HELLO never stops at a completed handshake: it
-            # doubles as re-registration. A restarted cloud's ROUTER holds
-            # no session until the next HELLO arrives — a completed-forever
-            # gate left the edge registered only in its own view while the
-            # cloud never learned the edge again (no heartbeat, no business
-            # routing, a permanent admission gate). The cloud dedupes
-            # same-session retries (refresh + re-accept, registered=False).
+            if connection_id in self._revoked_links:
+                continue
+            # Static and scanning links keep periodic HELLOs after the
+            # handshake as re-registration. An on-demand link instead stops
+            # when its PREPARE session is revoked; its pool releases the old
+            # runtime and creates a fresh session before retrying.
             if not handshake.should_send_hello(now):
                 continue
             hello = lwd_encode_link_message(handshake.hello)

@@ -469,7 +469,7 @@ Pattern `[LWD] topology update rejected: <rule>: <detail>`:
 ```text
 scene changed: edge_share -> lwd_cluster; restart the engine to change its plan
 global block changed: deployment.api_bind_base_port: 61000 -> 62000
-global block changed: feature_ctrl.enable_early_recv: False -> True
+global block changed: feature_ctrl.mixed_structured_output: False -> True
 existing instance modified: cloud 0.dp[0].ctrl_port: 5550 -> 5599
 existing instance modified: edge 0.coordination.connect_timeout: 5.0 -> 6.0
 instance removed: edge 1 (shrink is not supported; ...)

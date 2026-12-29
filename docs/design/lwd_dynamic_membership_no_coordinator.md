@@ -612,7 +612,6 @@ sequenceDiagram
 | `deployment.data_plane_host.deployment` | 可选，默认 `in_process`；本文只用该值 | UCX transport 运行在 Engine 进程内；`sidecar` 的按连接拆除不在首期范围 |
 | `deployment.data_plane_host.up_buffer_size` | 可选，单位 MiB | 边到云 UP 单块缓冲区大小；省略时按模型和 `max_num_batched_tokens` 推导并向上32 MiB对齐。显式值用于覆盖推导，同一条链两边必须一致，并直接决定连接内存 |
 | `deployment.data_plane_host.down_buffer_size` | 可选，默认32 MiB | 云到边 DOWN 单块缓冲区大小；同一条链两边必须一致，并计入每连接内存 |
-| `feature_ctrl.enable_early_recv` | 可选，默认 `false`；示例显式关闭 | 是否启用 early-recv；它只影响接收调度，不代表连接 READY，也不能替代动态建链状态检查 |
 | `feature_ctrl.scramble.enable` | 可选，默认 `false` | 数据面加扰开关，与成员发现和身份认证无关；示例关闭，启用时继续使用既有加扰参数和安全约束 |
 | `name` | **必需，新增的本节点身份字段** | 边云共用同一个 YAML 键；按 `role` 映射为运行时 `edge_name/cloud_name`。同云所有机器相同，同机不同云服务必须不同 |
 | `gateway.enabled` | 本文边云均为 `true` | 保留外部 API 网关的真实请求、prefix和usage流程；不表示由网关承担成员管理 |
@@ -654,7 +653,6 @@ deployment:
     down_buffer_size: 32
 
 feature_ctrl:
-  enable_early_recv: false
   scramble: {enable: false}
 
 name: edge-xxx
@@ -697,7 +695,6 @@ deployment:
     down_buffer_size: 32
 
 feature_ctrl:
-  enable_early_recv: false
   scramble: {enable: false}
 
 name: cloud-az1-023

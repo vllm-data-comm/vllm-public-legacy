@@ -31,6 +31,11 @@ class LwdHandshakeError(RuntimeError):
     """The edge-cloud handshake failed; the edge must not serve."""
 
 
+LWD_SESSION_REVOKED_REASON = (
+    "edge has no DP0-PREPARE session or its session was revoked"
+)
+
+
 class LwdEdgeHandshake:
     def __init__(
         self,
@@ -304,7 +309,7 @@ class LwdCloudHandshake:
         key = (hello.instance_id, hello.edge_boot_id, hello.session_id)
         registration = self._registrations.get(key)
         if registration is None:
-            return "edge has no DP0-PREPARE session or its session was revoked"
+            return LWD_SESSION_REVOKED_REASON
         if registration != LwdLinkRegistration.from_hello(hello):
             return "dynamic boot/descriptor/capability fence mismatch"
         if hello.dp_rank != self._dp_rank or hello.dp_size != self._dp_size:

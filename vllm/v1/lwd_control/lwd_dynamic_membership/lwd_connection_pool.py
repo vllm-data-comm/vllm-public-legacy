@@ -61,6 +61,10 @@ class LwdOnDemandConnectionPool:
     )
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _closed: bool = field(default=False, init=False)
+    _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False)
+    _revoked_sessions: dict[LwdConnectionKey, str] = field(
+        default_factory=dict, init=False
+    )
 
     def __post_init__(self) -> None:
         if self.max_connections < 1:
@@ -86,6 +90,7 @@ class LwdOnDemandConnectionPool:
         capacity_waiter: asyncio.Future[None] | None = None
         resumed = False
         loop = asyncio.get_running_loop()
+        self._loop = loop
         deadline = loop.time() + self.request_wait_timeout_s
         while True:
             wait: asyncio.Future[None] | asyncio.Future[LwdConnectionKey] | None = None
@@ -100,6 +105,9 @@ class LwdOnDemandConnectionPool:
                     self._capacity_waiters.remove(capacity_waiter)
                 entry = self._entries.get(key)
                 if entry is not None:
+                    self._invalidate_entry_locked(
+                        entry, self._revoked_sessions.get(key)
+                    )
                     if entry.descriptor != descriptor and entry.state != "connecting":
                         entry.incarnation_invalidated = True
                         if entry.state == "ready":
@@ -158,6 +166,39 @@ class LwdOnDemandConnectionPool:
                 raise
             if wait is capacity_waiter:
                 resumed = True
+
+    def invalidate(self, key: LwdConnectionKey, session_id: str) -> None:
+        """Invalidate one session from the control-plane IO thread."""
+        if self._closed:
+            return
+        self._revoked_sessions[key] = session_id
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        loop.call_soon_threadsafe(self._start_invalidation, key, session_id)
+
+    def _start_invalidation(self, key: LwdConnectionKey, session_id: str) -> None:
+        asyncio.create_task(self._invalidate(key, session_id))
+
+    async def _invalidate(self, key: LwdConnectionKey, session_id: str) -> None:
+        async with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._invalidate_entry_locked(entry, session_id)
+
+    def _invalidate_entry_locked(
+        self, entry: _LwdPoolEntry, session_id: str | None
+    ) -> None:
+        if session_id is None or entry.state == "draining":
+            return
+        if entry.view is not None and entry.view.session != session_id:
+            if self._revoked_sessions.get(entry.key) == session_id:
+                self._revoked_sessions.pop(entry.key, None)
+            return
+        if entry.state == "ready":
+            entry.incarnation_invalidated = True
+            entry.state = "draining"
+            entry.operation = asyncio.create_task(self._release(entry))
 
     @contextmanager
     def pin(self, key: LwdConnectionKey) -> Iterator[None]:
@@ -231,6 +272,22 @@ class LwdOnDemandConnectionPool:
             return
         async with self._lock:
             entry.view = view
+            revoked_session = self._revoked_sessions.get(entry.key)
+            if revoked_session is not None and revoked_session == view.session:
+                entry.incarnation_invalidated = True
+                entry.state = "draining"
+                entry.operation = asyncio.create_task(self._release(entry))
+                if not entry.ready.done():
+                    entry.ready.set_exception(
+                        RuntimeError(
+                            "[LWD] cloud session was revoked while connecting: "
+                            f"{entry.key}"
+                        )
+                    )
+                    entry.ready.exception()
+                return
+            if revoked_session is not None:
+                self._revoked_sessions.pop(entry.key, None)
             entry.state = "ready"
             self._entries.move_to_end(entry.key)
             if not entry.ready.done():
@@ -254,6 +311,13 @@ class LwdOnDemandConnectionPool:
         async with self._lock:
             if self._entries.get(entry.key) is entry:
                 self._entries.pop(entry.key)
+            revoked_session = self._revoked_sessions.get(entry.key)
+            if (
+                entry.view is not None
+                and revoked_session is not None
+                and revoked_session == entry.view.session
+            ):
+                self._revoked_sessions.pop(entry.key, None)
             if not entry.drained.done():
                 if error is None:
                     entry.drained.set_result(None)

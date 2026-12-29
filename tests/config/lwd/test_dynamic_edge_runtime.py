@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from lwd_config_under_test import LwdConfig, LwdConnectionId, LwdDP, LwdTopology
-from test_dynamic_membership import descriptor, local_payload, prepare
+from test_dynamic_membership import descriptor, local_payload, membership, prepare
 
 
 def _load_edge_runtime() -> Any:
@@ -151,6 +151,71 @@ def test_connection_takes_addr_and_coord_port_from_the_descriptor(
     assert connection.cloud.coord_port == 18000
 
 
+def test_connection_uses_each_cloud_dp_coord_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("vllm", "vllm.config"):
+        package = ModuleType(name)
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, name, package)
+    monkeypatch.setitem(
+        sys.modules, "vllm.config.lwd", sys.modules["lwd_config_under_test"]
+    )
+    desc = descriptor()
+    command = lwd_edge_runtime.LwdEdgeCommand(
+        "connect", desc, prepare(desc), desc.connection_keys("edge-a")[1]
+    )
+    command.edge = LwdDP(dp_idx=0, addr="10.10.0.31")
+
+    connection = lwd_edge_runtime._lwd_make_connection(command)
+
+    assert connection.cloud.dp_idx == 1
+    assert connection.cloud.addr == "10.30.0.24"
+    assert connection.cloud.coord_port == 18001
+
+
+def test_connection_falls_back_to_top_level_coord_port_for_legacy_dp_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("vllm", "vllm.config"):
+        package = ModuleType(name)
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, name, package)
+    monkeypatch.setitem(
+        sys.modules, "vllm.config.lwd", sys.modules["lwd_config_under_test"]
+    )
+    desc = descriptor()
+    legacy_dp = tuple(
+        membership.LwdDPEndpoint(
+            endpoint.dp_idx,
+            endpoint.addr,
+            endpoint.ctrl_port,
+            endpoint.data_port,
+        )
+        for endpoint in desc.dp
+    )
+    legacy = membership.LwdCloudDescriptor(
+        protocol_version=desc.protocol_version,
+        cloud_name=desc.cloud_name,
+        boot_id=desc.boot_id,
+        config_revision=desc.config_revision,
+        coord_addr=desc.coord_addr,
+        coord_port=desc.coord_port,
+        capability_digest=desc.capability_digest,
+        dp=legacy_dp,
+    )
+    keys = legacy.connection_keys("edge-a")
+    first = lwd_edge_runtime.LwdEdgeCommand("connect", legacy, prepare(legacy), keys[0])
+    first.edge = LwdDP(dp_idx=0, addr="10.10.0.31")
+    second = lwd_edge_runtime.LwdEdgeCommand(
+        "connect", legacy, prepare(legacy), keys[1]
+    )
+    second.edge = LwdDP(dp_idx=0, addr="10.10.0.31")
+
+    assert lwd_edge_runtime._lwd_make_connection(first).cloud.coord_port == 18000
+    assert lwd_edge_runtime._lwd_make_connection(second).cloud.coord_port is None
+
+
 def test_engine_adapter_requires_exactly_one_endpoint_worker() -> None:
     engine = _engine(build=[None, None])
     runtime = lwd_edge_runtime.LwdEdgeRuntimeAdapter(
@@ -234,6 +299,49 @@ def test_adapter_waits_for_engine_idle_then_removes_host_control_and_probes() ->
     assert engine._lwd_heartbeat.forgotten == [real_id]
     assert engine._lwd_runtime_connections == {}
     assert engine._lwd_draining_connections == set()
+
+
+def test_start_control_reports_revocation_for_the_owning_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "vllm",
+        "vllm.v1",
+        "vllm.v1.lwd_control",
+        "vllm.v1.lwd_control.lwd_comm",
+    ):
+        package = ModuleType(name)
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, name, package)
+    control_plane = ModuleType("vllm.v1.lwd_control.lwd_comm.lwd_control_plane")
+    control_plane.LwdEdgeControlPlane = _Plane
+    monkeypatch.setitem(sys.modules, control_plane.__name__, control_plane)
+    link_protocol = ModuleType("vllm.v1.lwd_control.lwd_comm.lwd_link_protocol")
+    link_protocol.LwdLinkRegistration = lambda **kwargs: SimpleNamespace(**kwargs)
+    monkeypatch.setitem(sys.modules, link_protocol.__name__, link_protocol)
+    engine = _engine()
+    runtime = lwd_edge_runtime.LwdEdgeRuntimeAdapter(
+        engine, zmq_path=lambda addr, port, source_addr: f"tcp://{addr}:{port}"
+    )
+    command = _command()
+    invalidated = []
+    runtime.bind_connection_pool(
+        SimpleNamespace(
+            invalidate=lambda key, session_id: invalidated.append((key, session_id))
+        )
+    )
+    real_id = LwdConnectionId("edge-a", "cloud-a", 0)
+    connection = SimpleNamespace(
+        connection_id=real_id,
+        cloud=SimpleNamespace(addr="10.30.0.23", ctrl_port=18001),
+        edge=SimpleNamespace(addr="10.10.0.31"),
+    )
+
+    runtime.start_control(connection, command.request, 1)
+    kwargs = engine._lwd_control_plane.links[0][1]
+    kwargs["on_session_revoked"]()
+
+    assert invalidated == [(command.key, command.request.session)]
 
 
 def _engine_methods(

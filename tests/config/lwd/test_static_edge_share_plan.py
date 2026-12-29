@@ -24,7 +24,6 @@ def _payload(pairs: list[tuple[int, int]]) -> dict[str, Any]:
             "data_plane_host": {"deployment": "in_process"},
         },
         "feature_ctrl": {
-            "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [

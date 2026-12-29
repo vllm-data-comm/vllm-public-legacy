@@ -67,7 +67,7 @@ class _LwdStaticPlanScanner:
         self._target = target
         self._cloud_name = lwd_static_cloud_name(cloud_instance.id)
         self._expected_dp = tuple(
-            LwdDPEndpoint(dp.dp_idx, dp.addr, dp.ctrl_port, dp.data_port)
+            LwdDPEndpoint(dp.dp_idx, dp.addr, dp.ctrl_port, dp.data_port, dp.coord_port)
             for dp in cloud_instance.dp
         )
         self._timeout_s = timeout_s
@@ -168,7 +168,9 @@ class _LwdStaticPlanEdgeRuntime(LwdEdgeRuntimeAdapter):
         self._engine._lwd_register_probe_cloud(connection)
         return connection
 
-    def start_control(self, connection: LwdDPConnection, request: Any) -> None:
+    def start_control(
+        self, connection: LwdDPConnection, request: Any, cloud_dp_size: int
+    ) -> None:
         from vllm.utils.network_utils import make_zmq_path
         from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import (
             LwdEdgeControlPlane,
@@ -181,7 +183,7 @@ class _LwdStaticPlanEdgeRuntime(LwdEdgeRuntimeAdapter):
         plane.add_link(
             make_zmq_path("tcp", cloud.addr, cloud.ctrl_port),
             connection.connection_id,
-            len(request.dp_indices),
+            cloud_dp_size,
         )
 
     def _connection_id(self, connection_id: LwdConnectionKey) -> LwdConnectionId:

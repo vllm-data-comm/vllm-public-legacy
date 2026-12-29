@@ -185,7 +185,6 @@ def build_topology(
             "clouds_num": len(clouds),
         },
         "feature_ctrl": {
-            "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": edges,
@@ -267,7 +266,6 @@ def main() -> None:
         default=8100,
         help="edge_share: primary edge API registration port",
     )
-    parser.add_argument("--enable-early-recv", action="store_true")
     parser.add_argument("--enable-scramble", action="store_true")
     parser.add_argument(
         "--scramble-custom-factor",
@@ -329,7 +327,6 @@ def main() -> None:
             gateway_connect_timeout=args.gateway_connect_timeout,
         )
         raw["feature_ctrl"] = {
-            "enable_early_recv": args.enable_early_recv,
             "scramble": {
                 "enable": args.enable_scramble,
                 "custom_factor": args.scramble_custom_factor,

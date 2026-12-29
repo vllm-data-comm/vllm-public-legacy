@@ -292,6 +292,83 @@ def test_changed_cloud_incarnation_ignores_release_for_a_revoked_session() -> No
     asyncio.run(exercise())
 
 
+def test_revoked_cloud_session_rebuilds_without_a_descriptor_change() -> None:
+    async def exercise() -> None:
+        _, driver, lifecycle = _lifecycle()
+        pool = LwdOnDemandConnectionPool(
+            "edge-a", lifecycle, request_wait_timeout_s=1.0, drain_timeout_s=0.01
+        )
+        key = await pool.ensure_link("cloud-a", 0, _membership(0))
+        old_session = lifecycle._views[key].session
+
+        pool.invalidate(key, old_session)
+        await pool.ensure_link("cloud-a", 0, _membership(0))
+
+        assert len(driver.prepared) == 2
+        assert lifecycle._views[key].session != old_session
+        await pool.close()
+
+    asyncio.run(exercise())
+
+
+def test_late_revocation_for_an_old_session_does_not_release_its_replacement() -> None:
+    async def exercise() -> None:
+        _, driver, lifecycle = _lifecycle()
+        pool = LwdOnDemandConnectionPool(
+            "edge-a", lifecycle, request_wait_timeout_s=1.0, drain_timeout_s=0.01
+        )
+        key = await pool.ensure_link("cloud-a", 0, _membership(0))
+        old_session = lifecycle._views[key].session
+        restarted = replace(_membership(0), boot_id="different-boot")
+        await pool.ensure_link("cloud-a", 0, restarted)
+        current_session = lifecycle._views[key].session
+
+        pool.invalidate(key, old_session)
+        await pool.ensure_link("cloud-a", 0, restarted)
+
+        assert len(driver.prepared) == 2
+        assert lifecycle._views[key].session == current_session
+        await pool.close()
+
+    asyncio.run(exercise())
+
+
+def test_revocation_during_connect_releases_the_old_view_before_retry() -> None:
+    async def exercise() -> None:
+        _, driver, lifecycle = _lifecycle()
+        original_connect = driver.connect
+        started = threading.Event()
+        finish = threading.Event()
+
+        def blocking_connect(key: Any, request: Any) -> None:
+            started.set()
+            if not finish.wait(timeout=2):
+                raise TimeoutError("test connection was not released")
+            original_connect(key, request)
+
+        driver.connect = blocking_connect
+        pool = LwdOnDemandConnectionPool(
+            "edge-a", lifecycle, request_wait_timeout_s=1.0, drain_timeout_s=0.01
+        )
+        waiting = asyncio.create_task(pool.ensure_link("cloud-a", 0, _membership(0)))
+        assert await asyncio.to_thread(started.wait, 1)
+        key = lwd_protocol.LwdConnectionKey("edge-a", "cloud-a", 0)
+        old_session = lifecycle._views[key].session
+
+        pool.invalidate(key, old_session)
+        finish.set()
+        with pytest.raises(RuntimeError, match="revoked while connecting"):
+            await waiting
+        assert await pool.ensure_link("cloud-a", 0, _membership(0)) == key
+
+        assert driver.released == [0.01]
+        assert len(driver.prepared) == 2
+        assert lifecycle._views[key].session != old_session
+        await pool.close()
+
+    asyncio.run(exercise())
+
+
 class _Driver:
     def __init__(self, membership: LwdEdgeMembership) -> None:
         self.membership = membership
@@ -301,6 +378,7 @@ class _Driver:
         self.released: list[float] = []
         self.fail_connect = False
         self.fail_remote_release = False
+        self.fail_local_release = False
 
     def prepare(self, descriptor: Any, request: Any) -> None:
         self.prepared.append((descriptor, request))
@@ -320,6 +398,8 @@ class _Driver:
         self.released.append(drain_timeout_s)
         if self.fail_remote_release:
             raise LwdRemoteReleaseError(cloud_name)
+        if self.fail_local_release:
+            raise TimeoutError("injected local release failure")
 
 
 def _lifecycle() -> tuple[LwdEdgeMembership, _Driver, LwdOnDemandEdgeLifecycle]:
@@ -369,6 +449,22 @@ def test_lifecycle_completes_local_release_when_remote_down_is_lost() -> None:
 
     assert driver.released == [0.01]
     assert membership.view("cloud-a", 0) is None
+
+
+def test_lifecycle_rebuilds_with_a_new_descriptor_after_local_release_failure() -> None:
+    membership, driver, lifecycle = _lifecycle()
+    descriptor = _membership(0).to_descriptor("cloud-a", 0)
+    key = lwd_protocol.LwdConnectionKey("edge-a", "cloud-a", 0)
+    view = lifecycle.connect(key, descriptor)
+    driver.fail_local_release = True
+
+    with pytest.raises(TimeoutError, match="injected local release failure"):
+        lifecycle.release(view, drain_timeout_s=0.01)
+
+    replacement = lifecycle.connect(key, replace(descriptor, boot_id="new-boot"))
+
+    assert replacement.session != view.session
+    assert membership.view("cloud-a", 0) == replacement
 
 
 def test_on_demand_assembly_creates_only_the_engine_connector_and_fixed_pool() -> None:

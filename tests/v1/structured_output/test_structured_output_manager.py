@@ -876,7 +876,7 @@ def _replay_scheduler() -> LwdEdgeScheduler:
                 "clouds_num": 1,
                 "hccl_world_size": 2,
             },
-            "feature_ctrl": {"enable_early_recv": False},
+            "feature_ctrl": {},
             "edges": [
                 {
                     "id": 0,
