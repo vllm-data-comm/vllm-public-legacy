@@ -86,6 +86,18 @@ def _generation_engine(
     return engine, sent
 
 
+def test_engine_ready_event_identifies_scoped_dp() -> None:
+    engine = _cloud_engine()
+    engine._lwd_engine_index = 1
+
+    engine._lwd_report_engine_ready()
+
+    assert engine.cloud_control_event_queue.get_nowait() == {
+        "type": "engine_ready",
+        "dp_idx": 1,
+    }
+
+
 def test_add_request_reserves_before_native_add_then_replies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

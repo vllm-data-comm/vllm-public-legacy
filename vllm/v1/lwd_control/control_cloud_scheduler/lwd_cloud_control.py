@@ -87,6 +87,7 @@ class LwdCloudControlBridge:
         event_queue: Any,
         membership_reporter: Any | None = None,
         static_plan_cloud: Any | None = None,
+        dynamic_startup: Any | None = None,
     ) -> None:
         if isinstance(command_queue, (list, tuple)):
             self._command_queues = list(command_queue)
@@ -97,6 +98,7 @@ class LwdCloudControlBridge:
         self._event_queue = event_queue
         self._membership_reporter = membership_reporter
         self._static_plan_cloud = static_plan_cloud
+        self._dynamic_startup = dynamic_startup
         self._probe_futures: dict[str, tuple[int, asyncio.Future[LwdProbeResult]]] = {}
         self._usage_futures: dict[str, _LwdUsageRegistration] = {}
         self._lwd_orphan_usage_events = 0
@@ -323,6 +325,10 @@ class LwdCloudControlBridge:
             except queue.Empty:
                 continue
             kind = event.get("type")
+            if kind == "engine_ready":
+                if self._dynamic_startup is not None:
+                    self._dynamic_startup.mark_dp_ready(event["dp_idx"])
+                continue
             if kind == "static_plan_peer_lost":
                 edge_id = event.get("edge_id")
                 dp_idx = event.get("dp_idx")
@@ -970,6 +976,7 @@ def start_lwd_cloud_control_server(
         event_queue,
         membership_reporter=membership_reporter,
         static_plan_cloud=dynamic_cloud if plan_membership else None,
+        dynamic_startup=dynamic_startup,
     )
     cloud_probe_timeout = max(coord_cfg.probe_timeout - PROBE_HEADROOM_S, 1.0)
     # The front-end never builds the model, so its hf_config is still the
