@@ -106,3 +106,32 @@ def test_retire_is_idempotent_until_the_pending_seqno_drains(monkeypatch) -> Non
     ledger.complete_seqno(CONNECTION_A, 0)
     assert "e0-r1" not in ledger.request_routes
     assert "e0-r1" not in ledger.retired_req_ids
+
+
+def test_post_step_drops_pending_c2e_for_released_request(lwd_records) -> None:
+    scheduler = SimpleNamespace(requests={}, lwd_recv_rows={}, pending_c2e=[])
+    ledger = LwdCloudLedger(scheduler)
+    engine: Any = object.__new__(LwdCloudEngineCore)
+    engine.scheduler = scheduler
+    engine._lwd_ledger = ledger
+    engine.check_for_draft_tokens = False
+    engine._lwd_drain_irecv_completions = lambda: None
+    engine._lwd_log_cloud_concurrency = lambda: None
+    notify = LwdC2eNotify(
+        hidden_num_elements=0,
+        top_id_ths=[],
+        num_accepted_tokens=[0],
+        req_ids=["e0-released"],
+        finish_reasons=[-1],
+        down_seqno=-1,
+    )
+    scheduler.pending_c2e = [notify]
+    lwd_records.clear()
+
+    engine.post_step(False)
+
+    assert scheduler.pending_c2e == []
+    assert any(
+        "dropping C2E notify for released connection" in record.getMessage()
+        for record in lwd_records
+    )
