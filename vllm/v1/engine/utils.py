@@ -1587,6 +1587,8 @@ def wait_for_engine_startup(
 
     if launch.dynamic_membership_startup is not None:
         for engine in core_engines:
+            if not engine.local:
+                continue
             launch.dynamic_membership_startup.mark_dp_ready(
                 int.from_bytes(engine.identity, "little")
             )

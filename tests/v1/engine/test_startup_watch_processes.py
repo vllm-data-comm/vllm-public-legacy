@@ -4,14 +4,16 @@
 import os
 from contextlib import nullcontext
 from multiprocessing import connection
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace
 
+import msgspec
 import pytest
 import torch
 import zmq
 
 import vllm.platforms as platforms
+from vllm.config import ParallelConfig
 from vllm.utils import torch_utils
 from vllm.v1.engine import core as core_module
 from vllm.v1.engine import utils as engine_utils
@@ -20,10 +22,20 @@ from vllm.v1.engine.utils import (
     CoreEngine,
     CoreEngineLaunch,
     CoreEngineProcManager,
+    CoreEngineState,
     EngineZmqAddresses,
     wait_for_engine_startup,
 )
 from vllm.v1.executor import UniProcExecutor, multiproc_executor
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_protocol import (
+    LwdCloudDescriptor,
+    LwdDPEndpoint,
+)
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_runtime import (
+    LwdCloudStartup,
+    LwdCloudStartupGroup,
+)
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_sessions import LwdLocalCloud
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -318,3 +330,79 @@ def test_wait_for_engine_startup_reports_watched_process_exit():
         exc_info.value
     )
     assert "Failed frontend proc(s): {'RustFrontend': 1}" in str(exc_info.value)
+
+
+def test_wait_for_engine_startup_reports_only_local_dp_to_lwd():
+    cloud = LwdLocalCloud(
+        LwdCloudDescriptor(
+            protocol_version=1,
+            cloud_name="cloud-a",
+            boot_id="boot",
+            config_revision="revision",
+            coord_addr="127.0.0.1",
+            coord_port=30100,
+            capability_digest="capability",
+            dp=(
+                LwdDPEndpoint(
+                    dp_idx=0,
+                    addr="127.0.0.1",
+                    ctrl_port=30000,
+                    data_port=16666,
+                ),
+            ),
+            cloud_dp_size=2,
+        )
+    )
+    startup = LwdCloudStartupGroup({0: LwdCloudStartup(cloud, (0,))})
+    launch = CoreEngineLaunch(
+        engine_manager=None,
+        coordinator=None,
+        addresses=EngineZmqAddresses(inputs=[], outputs=[]),
+        tensor_queue=None,
+        dynamic_membership_startup=startup,
+    )
+    parallel_config = ParallelConfig()
+    parallel_config.data_parallel_size_local = 1
+    engines = [CoreEngine(0, local=True), CoreEngine(1, local=False)]
+    ctx = zmq.Context()
+    handshake_socket = ctx.socket(zmq.ROUTER)
+    port = handshake_socket.bind_to_random_port("tcp://127.0.0.1")
+
+    def run_engine(engine: CoreEngine) -> None:
+        socket = ctx.socket(zmq.DEALER)
+        socket.setsockopt(zmq.IDENTITY, engine.identity)
+        socket.connect(f"tcp://127.0.0.1:{port}")
+        headless = not engine.local
+        for status in ("HELLO", "READY"):
+            socket.send(
+                msgspec.msgpack.encode(
+                    {"status": status, "local": engine.local, "headless": headless}
+                )
+            )
+            if status == "HELLO":
+                socket.recv()
+        socket.close(linger=0)
+
+    threads = [Thread(target=run_engine, args=(engine,)) for engine in engines]
+    try:
+        for thread in threads:
+            thread.start()
+        wait_for_engine_startup(
+            handshake_socket,
+            engines,
+            parallel_config,
+            coordinated_dp=False,
+            cache_config=None,
+            launch=launch,
+        )
+        for thread in threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+    finally:
+        for thread in threads:
+            thread.join(timeout=5)
+        handshake_socket.close(linger=0)
+        ctx.term()
+
+    assert all(engine.state == CoreEngineState.READY for engine in engines)
+    assert cloud.self_ready

@@ -469,9 +469,16 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         lwd_logger.info(
             "[LWD][cloud] engine assembled: control plane on %s", plane.endpoint
         )
+        self._lwd_report_engine_ready()
         # The liveness epoch / scramble generation `self._lwd_boot_id` was
         # drawn in __init__ before this plane was built, so every accept and
         # heartbeat already carries it.
+
+    def _lwd_report_engine_ready(self) -> None:
+        if self.cloud_control_event_queue is not None:
+            self.cloud_control_event_queue.put(
+                {"type": "engine_ready", "dp_idx": self._lwd_engine_index}
+            )
 
     def _lwd_decode(self, payload: bytes) -> tuple[LwdMessage, LwdExtra]:
         return lwd_decode_edge_to_cloud(payload)

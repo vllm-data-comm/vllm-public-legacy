@@ -9,6 +9,7 @@ import importlib.util
 import queue
 import sys
 import threading
+import time
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -325,6 +326,30 @@ def test_membership_events_are_submitted_instead_of_becoming_usage_orphans(
         event_queue.put({"type": "membership_ready", "request": request, "dp_idx": 0})
         assert reporter.reported.wait(timeout=1), "membership event was not dispatched"
         assert reporter.reports == [("membership_ready", request, 0)]
+    finally:
+        bridge.close()
+        bridge._dispatch_thread.join(timeout=1)
+
+
+def test_engine_ready_event_marks_scoped_dp_ready(control_module: Any) -> None:
+    scoped = descriptor().to_dict()
+    scoped["dp"] = [scoped["dp"][1]]
+    scoped["cloud_dp_size"] = 2
+    cloud = membership.LwdLocalCloud(membership.LwdCloudDescriptor.from_dict(scoped))
+    startup = membership.LwdCloudStartupGroup(
+        {1: membership.LwdCloudStartup(cloud, (1,))}
+    )
+    event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+    bridge = control_module.LwdCloudControlBridge(
+        queue.Queue(), event_queue, dynamic_startup=startup
+    )
+    bridge.start()
+    try:
+        event_queue.put({"type": "engine_ready", "dp_idx": 1})
+        deadline = time.monotonic() + 1
+        while not cloud.self_ready and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert cloud.self_ready
     finally:
         bridge.close()
         bridge._dispatch_thread.join(timeout=1)
