@@ -104,6 +104,25 @@ def test_single_pair_edge_share_is_the_degenerate_pipeline_form() -> None:
     assert topology.connections("cloud", 0) == (connection,)
 
 
+@pytest.mark.parametrize(
+    ("sample", "alias", "scene"),
+    [
+        ("s2_edge_share_1dp.yaml", "iaas", "edge_share"),
+        ("s1_pair_1dp.yaml", "maas", "lwd_cluster"),
+    ],
+)
+def test_scene_aliases_normalize_at_topology_parse(
+    sample: str, alias: str, scene: str
+) -> None:
+    raw = topology_payload(sample)
+    raw["deployment"]["scene"] = alias
+
+    topology = LwdTopology.from_dict(raw)
+
+    assert topology.deployment.scene == scene
+    assert raw["deployment"]["scene"] == alias
+
+
 def test_edge_share_still_requires_equal_instance_counts() -> None:
     raw = minimal_edge_share_payload()
     raw["deployment"]["edges_num"] = 2
