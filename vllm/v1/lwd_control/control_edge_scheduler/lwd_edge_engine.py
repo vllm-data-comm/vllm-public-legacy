@@ -589,7 +589,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             # filters, and by instance identity, never by the startup
             # connection set.
             if (
-                scene == "maas"
+                scene == "lwd_cluster"
                 and connection.connection_id.edge_id != self.lwd_config.instance_id
             ):
                 lwd_logger.error(

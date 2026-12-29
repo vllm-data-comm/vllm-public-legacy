@@ -745,7 +745,7 @@ def test_lwd_mixed_cloud_loads_deployment_tokenizer(monkeypatch, mixed_cloud):
         topology = LwdTopology.from_dict(
             {
                 "deployment": {
-                    "scene": "maas",
+                    "scene": "lwd_cluster",
                     "hccl_world_size": 2,
                     "edges_num": 1,
                     "clouds_num": 1,
@@ -871,7 +871,7 @@ def _replay_scheduler() -> LwdEdgeScheduler:
     topology = LwdTopology.from_dict(
         {
             "deployment": {
-                "scene": "maas",
+                "scene": "lwd_cluster",
                 "edges_num": 1,
                 "clouds_num": 1,
                 "hccl_world_size": 2,

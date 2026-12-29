@@ -17,7 +17,7 @@ from lwd_config_under_test import (
 def _payload(pairs: list[tuple[int, int]]) -> dict[str, Any]:
     return {
         "deployment": {
-            "scene": "iaas",
+            "scene": "edge_share",
             "edges_num": len(pairs),
             "clouds_num": len(pairs),
             "data_plane_comm": "host",

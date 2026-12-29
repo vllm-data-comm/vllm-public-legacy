@@ -10,7 +10,11 @@ from typing import Any
 
 import yaml
 
-SCENES = ("iaas", "maas")
+SCENES = ("edge_share", "lwd_cluster")
+# Standalone tool: keep these labels in sync with vllm/config/lwd/topology.py.
+_SCENE_DISPLAY_NAMES = {"edge_share": "iaas", "lwd_cluster": "maas"}
+_SCENE_ALIASES = {display: scene for scene, display in _SCENE_DISPLAY_NAMES.items()}
+_SCENE_CHOICES = (*SCENES, *_SCENE_ALIASES)
 
 
 def _instances(value: str) -> list[tuple[int, str]]:
@@ -34,7 +38,7 @@ def _instances(value: str) -> list[tuple[int, str]]:
 
 
 def _edge_instances(scene: str, value: str, cloud_count: int) -> list[tuple[int, str]]:
-    if scene == "iaas":
+    if scene == "edge_share":
         if "@" in value or "," in value:
             raise ValueError(
                 "iaas requires one plain edge IP; edge IDs follow cloud IDs"
@@ -136,6 +140,7 @@ def build_topology(
     gateway_connect_timeout: float = 10.0,
 ) -> dict[str, Any]:
     """Allocate global ranks; host-local physical devices remain launch settings."""
+    scene = _SCENE_ALIASES.get(scene, scene)
     if scene not in SCENES:
         raise ValueError(f"Unknown scene: {scene}")
     if type(dp) is not int or dp < 1:
@@ -146,11 +151,11 @@ def build_topology(
         raise ValueError("All generated coordination ports must be within 1..65535")
     if not 1 <= api_rpc_port <= 65535:
         raise ValueError("The generated API RPC port must be within 1..65535")
-    if scene == "iaas" and "@" not in cloud_machines:
+    if scene == "edge_share" and "@" not in cloud_machines:
         raise ValueError("iaas requires --cloud-machines ID@IP entries")
     cloud_instances = _cloud_instances(cloud_machines, cloud_cards, dp)
     instances = _edge_instances(scene, edge_machines, len(cloud_instances))
-    shared = scene == "iaas"
+    shared = scene == "edge_share"
     edges = [
         _instance(identity, address, [[0 if shared else identity] for _ in range(dp)])
         for identity, address in instances
@@ -243,7 +248,15 @@ def _validate(raw: dict[str, Any]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scene", required=True, choices=SCENES)
+    parser.add_argument(
+        "--scene",
+        required=True,
+        choices=_SCENE_CHOICES,
+        help=(
+            "Scene: iaas (edge_share) or maas (lwd_cluster); "
+            "all four names are accepted"
+        ),
+    )
     for name, help_text in (
         ("edge-machines", "Edge IPs; multiple instances require ID@IP per instance"),
         ("cloud-machines", "Cloud IPs; iaas requires ID@IP per instance"),
@@ -264,7 +277,7 @@ def main() -> None:
         "--api-rpc-port",
         type=int,
         default=8100,
-        help="edge_share: primary edge API registration port",
+        help="iaas: primary edge API registration port",
     )
     parser.add_argument("--enable-scramble", action="store_true")
     parser.add_argument(

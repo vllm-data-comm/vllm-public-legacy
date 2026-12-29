@@ -28,7 +28,7 @@ def _payload(instances: int) -> dict[str, Any]:
     cloud ports so modifications are easy to spot in rejection reasons."""
     return {
         "deployment": {
-            "scene": "iaas",
+            "scene": "edge_share",
             "edges_num": instances,
             "clouds_num": instances,
             "data_plane_comm": "host",
@@ -101,9 +101,22 @@ def test_adding_two_pairs_at_once_is_accepted() -> None:
 
 def test_scene_change_is_rejected() -> None:
     new = _payload(1)
-    new["deployment"]["scene"] = "maas"
+    new["deployment"]["scene"] = "lwd_cluster"
     new["edges"][0].pop("api")
-    assert "scene changed" in _rejected(_payload(1), new)
+    reason = _rejected(_payload(1), new)
+    assert "scene changed: iaas -> maas" in reason
+
+
+def test_scene_alias_spelling_is_not_a_scene_change() -> None:
+    new = _payload(1)
+    new["deployment"]["scene"] = "iaas"
+
+    verdict = diff_topology(
+        LwdTopology.from_dict(_payload(1)), LwdTopology.from_dict(new)
+    )
+
+    assert not isinstance(verdict, LwdTopologyUpdateRejected)
+    assert verdict.new_connections == ()
 
 
 def test_frozen_deployment_field_is_rejected() -> None:
@@ -239,7 +252,7 @@ def _shared_cloud_payload(edges: int) -> dict[str, Any]:
     required on every instance once more than one instance exists)."""
     return {
         "deployment": {
-            "scene": "maas",
+            "scene": "lwd_cluster",
             "edges_num": edges,
             "clouds_num": 1,
             "data_plane_comm": "host",

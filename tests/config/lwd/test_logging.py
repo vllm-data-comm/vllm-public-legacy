@@ -59,6 +59,8 @@ def test_log_contains_complete_selected_config_without_reading_key_contents(
         identity,
     )
     topology = actual["topology"]
+    assert config.topology.deployment.scene == "lwd_cluster"
+    assert topology["deployment"]["scene"] == "maas"
     assert topology.pop("digest") == config.topology.digest
     assert topology.pop("frontend_digest") == config.topology.frontend_digest
     assert [(link["edge"], link["cloud"]) for link in topology["instance_links"]] == [
@@ -119,7 +121,7 @@ def test_log_includes_multi_instance_api_endpoint(
 
 def _host_topology_file(directory: Path) -> Path:
     """Write a host-comm layout: no ranks, no hccl_world_size, data_port per DP."""
-    raw = topology_payload("s2_iaas_2dp.yaml")
+    raw = topology_payload("s2_edge_share_2dp.yaml")
     deployment = raw["deployment"]
     deployment["data_plane_comm"] = "host"
     deployment["data_plane_host"] = {"up_buffer_size": 64, "down_buffer_size": 32}
@@ -132,7 +134,7 @@ def _host_topology_file(directory: Path) -> Path:
         for dp in cloud["dp"]:
             dp["data_port"] = port
             port += 1
-    if deployment["scene"] == "iaas":
+    if deployment["scene"] == "edge_share":
         for cloud in raw["clouds"]:
             cloud.setdefault(
                 "coordination", {"enabled": True, "listen_host": "0.0.0.0"}
@@ -167,13 +169,27 @@ def test_log_shows_the_effective_host_qos(
     )
 
 
+def test_log_shows_iaas_for_edge_share(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _host_topology_file(tmp_path)
+    config = LwdConfig.from_dict({"path": str(path), "role": "edge", "instance_id": 1})
+    assert config.topology.deployment.scene == "edge_share"
+
+    with caplog.at_level(logging.INFO):
+        log_lwd_config(logging.getLogger("test.lwd-config"), config)
+
+    result = json.loads(caplog.records[-1].getMessage().split("resolved=", 1)[1])
+    assert result["lwd_config"]["topology"]["deployment"]["scene"] == "iaas"
+
+
 def test_log_shows_device_comm_as_unmarked(
     lwd_yaml_dir: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Device (HCCL) comm keeps the historical behaviour: nothing is marked."""
     config = LwdConfig.from_dict(
         {
-            "path": str(lwd_yaml_dir / "s2_iaas_2dp.yaml"),
+            "path": str(lwd_yaml_dir / "s2_edge_share_2dp.yaml"),
             "role": "edge",
             "instance_id": 1,
         }

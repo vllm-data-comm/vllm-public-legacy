@@ -53,12 +53,12 @@ def _payload(
         "edges": edges,
         "clouds": clouds,
     }
-    if scene == "iaas":
+    if scene == "edge_share":
         edges[0]["api"] = {"rpc_port": f"{edges[0]['dp'][0]['addr']}:8100"}
         payload["instance_links"] = [
             {"edge": edge, "cloud": cloud} for edge, cloud in links
         ]
-    if scene == "maas" and (len(edges) > 1 or len(clouds) > 1):
+    if scene == "lwd_cluster" and (len(edges) > 1 or len(clouds) > 1):
         # Full-mesh with more than one instance demands an enabled
         # coordination block per instance (see `_validate_scene`).
         for edge in edges:
@@ -77,7 +77,7 @@ def _payload(
 # Only repeated field names are assembled; ranks, ports and links stay explicit.
 PAYLOADS: dict[str, dict[str, Any]] = {
     "s1_pair_1dp.yaml": _payload(
-        "maas",
+        "lwd_cluster",
         9,
         [
             _instance(0, "10.0.0.1", [[0]]),
@@ -88,7 +88,7 @@ PAYLOADS: dict[str, dict[str, Any]] = {
         [(0, 0)],
     ),
     "s1_pair_2dp.yaml": _payload(
-        "maas",
+        "lwd_cluster",
         9,
         [
             _instance(0, "10.0.0.1", [[0], [0]]),
@@ -98,8 +98,8 @@ PAYLOADS: dict[str, dict[str, Any]] = {
         ],
         [(0, 0)],
     ),
-    "s2_iaas_1dp.yaml": _payload(
-        "iaas",
+    "s2_edge_share_1dp.yaml": _payload(
+        "edge_share",
         17,
         [
             _instance(0, "10.0.0.1", [[0]]),
@@ -111,8 +111,8 @@ PAYLOADS: dict[str, dict[str, Any]] = {
         ],
         [(0, 0), (1, 1)],
     ),
-    "s2_iaas_2dp.yaml": _payload(
-        "iaas",
+    "s2_edge_share_2dp.yaml": _payload(
+        "edge_share",
         17,
         [
             _instance(0, "10.0.0.1", [[0], [0]]),
@@ -125,7 +125,7 @@ PAYLOADS: dict[str, dict[str, Any]] = {
         [(0, 0), (1, 1)],
     ),
     "s3_shared_cloud_1dp.yaml": _payload(
-        "maas",
+        "lwd_cluster",
         10,
         [
             _instance(0, "10.0.0.1", [[0]]),
@@ -137,7 +137,7 @@ PAYLOADS: dict[str, dict[str, Any]] = {
         [(0, 0), (1, 0)],
     ),
     "s3_shared_cloud_2dp.yaml": _payload(
-        "maas",
+        "lwd_cluster",
         10,
         [
             _instance(0, "10.0.0.1", [[0], [0]]),
@@ -148,8 +148,8 @@ PAYLOADS: dict[str, dict[str, Any]] = {
         ],
         [(0, 0), (1, 0)],
     ),
-    "s4_maas_1dp.yaml": _payload(
-        "maas",
+    "s4_lwd_cluster_1dp.yaml": _payload(
+        "lwd_cluster",
         18,
         [
             _instance(0, "10.0.0.1", [[0]]),
@@ -161,8 +161,8 @@ PAYLOADS: dict[str, dict[str, Any]] = {
         ],
         [(0, 0), (0, 1), (1, 0), (1, 1)],
     ),
-    "s4_maas_2dp.yaml": _payload(
-        "maas",
+    "s4_lwd_cluster_2dp.yaml": _payload(
+        "lwd_cluster",
         18,
         [
             _instance(0, "10.0.0.1", [[0], [0]]),
@@ -220,7 +220,7 @@ def host_cluster_payload(
     ]
     return {
         "deployment": {
-            "scene": "maas",
+            "scene": "lwd_cluster",
             "edges_num": 3,
             "clouds_num": 2,
             "data_plane_comm": "host",
@@ -277,7 +277,7 @@ def edge_share_attach_payload(
     ]
     return {
         "deployment": {
-            "scene": "iaas",
+            "scene": "edge_share",
             "edges_num": 3,
             "clouds_num": 3,
             "data_plane_comm": "host",

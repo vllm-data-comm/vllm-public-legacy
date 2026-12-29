@@ -22,6 +22,7 @@ from vllm.config.lwd import (
     LwdTopologyIncrement,
     LwdTopologyUpdateRejected,
     diff_topology,
+    display_lwd_scene,
 )
 from vllm.exceptions import VLLMValidationError
 from vllm.lwd_logger import lwd_logger
@@ -197,7 +198,7 @@ class LwdBaseEngineCore(EngineCoreProc):
             lwd_logger.info(
                 "[LWD] topology watch NOT started: role=%s scene=%s host_comm=%s",
                 self.lwd_config.role,
-                self.lwd_config.topology.deployment.scene,
+                display_lwd_scene(self.lwd_config.topology.deployment.scene),
                 self.lwd_config.topology.is_host_comm,
             )
 
@@ -223,7 +224,8 @@ class LwdBaseEngineCore(EngineCoreProc):
             return False
         scene = self.lwd_config.topology.deployment.scene
         return self.lwd_config.topology.is_host_comm and (
-            scene == "maas" or (scene == "iaas" and self.lwd_config.role == "edge")
+            scene == "lwd_cluster"
+            or (scene == "edge_share" and self.lwd_config.role == "edge")
         )
 
     def _lwd_start_topology_watch(self) -> None:

@@ -63,7 +63,7 @@ def _config(prefix_enabled: bool) -> SimpleNamespace:
                 tenant_key_file=None,
             ),
             topology=SimpleNamespace(
-                deployment=SimpleNamespace(scene="maas"),
+                deployment=SimpleNamespace(scene="lwd_cluster"),
                 dynamic_membership=False,
             ),
             instance_id=0,
