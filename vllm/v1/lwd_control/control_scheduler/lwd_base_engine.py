@@ -152,6 +152,15 @@ class LwdBaseEngineCore(EngineCoreProc):
         # shutdown reaches it after a failed assembly too.
         self._lwd_topology_watch_stop = threading.Event()
         vllm_config = kwargs["vllm_config"]
+        lwd_config = vllm_config.lwd_config
+        if lwd_config is not None:
+            from vllm.platforms import current_platform
+
+            if current_platform.device_type != "npu":
+                raise ValueError(
+                    "[LWD] only supports the NPU platform; "
+                    f"current platform is {current_platform.device_name}"
+                )
         scheduler_config = vllm_config.scheduler_config
         scheduler_config.scheduler_cls = self.lwd_scheduler_cls
         chunked_prefill_wanted = scheduler_config.enable_chunked_prefill
