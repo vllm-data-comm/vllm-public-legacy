@@ -593,6 +593,13 @@ class LwdTopology:
 
     @classmethod
     def from_dict(cls, raw: Any) -> "LwdTopology":
+        if isinstance(raw, dict) and isinstance(raw.get("deployment"), dict):
+            deployment = raw["deployment"]
+            scene = {"iaas": "edge_share", "maas": "lwd_cluster"}.get(
+                deployment.get("scene")
+            )
+            if scene is not None:
+                raw = raw | {"deployment": deployment | {"scene": scene}}
         if (
             isinstance(raw, dict)
             and isinstance(raw.get("deployment"), dict)
