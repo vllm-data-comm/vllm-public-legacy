@@ -2,6 +2,8 @@
 
 > 状态：公共 host、共享执行核心与 GPU V1/V2 薄适配已实现并完成 CPU UT；Qwen3.6-27B 与 DSV4.1 已完成**文本场景**真机精度和长短序列性能对照，DSV4/DSV4.1 多模态专用 wrapper 已完成模型级回归，其余组合、多模态真机与故障场景待回归。
 >
+> 当前限制：LWD（edge 与 cloud）都只允许 NPU 平台启动；GPU edge 代码保留为历史实现，CUDA 平台在原有 worker 选择逻辑前 fail-fast（原逻辑保留，后续移除 guard 即可放开），其他非 NPU 平台在 LWD engine 初始化前 fail-fast。
+>
 > 目标目录：`D:\work\AI_infer\main\main_gpu`。
 >
 > 目标分支：vllm 与 vllm-ascend 均使用 `main_support_gpu`。
