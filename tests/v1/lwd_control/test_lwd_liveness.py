@@ -921,6 +921,7 @@ def test_new_peer_registration_resets_the_down_seqno_baseline(
         engine._lwd_down_recovery = recovery
         engine._lwd_connection_sessions = {}
         engine._lwd_connection_of = lambda _peer: CONNECTION
+        engine._lwd_connection_boots = {CONNECTION: "old-boot"}
         monkeypatch.setattr(
             lwd_edge_engine, "lwd_register_scramble_peer", lambda *_, **__: None
         )
@@ -930,5 +931,35 @@ def test_new_peer_registration_resets_the_down_seqno_baseline(
         )
 
         assert recovery.accept(CONNECTION, 0, "new-stream") == ["new-stream"]
+    finally:
+        recovery.close()
+
+
+def test_same_cloud_reregistration_keeps_the_down_seqno_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recovery = LwdSeqnoRecovery(
+        "lwd_down",
+        lambda *_args: None,
+        lambda *_args: None,
+        lambda *_args: None,
+    )
+    try:
+        for seqno in range(400):
+            assert recovery.accept(CONNECTION, seqno, seqno) == [seqno]
+        engine: Any = object.__new__(LwdEdgeEngineCore)
+        engine._lwd_down_recovery = recovery
+        engine._lwd_connection_sessions = {}
+        engine._lwd_connection_of = lambda _peer: CONNECTION
+        engine._lwd_connection_boots = {CONNECTION: "same-boot"}
+        monkeypatch.setattr(
+            lwd_edge_engine, "lwd_register_scramble_peer", lambda *_, **__: None
+        )
+
+        engine._lwd_handle_peer_registered(
+            LwdPeer(0, 0), session_id="session", boot_id="same-boot"
+        )
+
+        assert recovery.accept(CONNECTION, 400, "payload") == ["payload"]
     finally:
         recovery.close()

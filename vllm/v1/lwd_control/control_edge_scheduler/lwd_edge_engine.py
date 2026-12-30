@@ -251,6 +251,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # from the hello -- a dynamic link's hello carries its per-cloud
         # session, a static one the engine's own.
         self._lwd_connection_sessions: dict[LwdConnectionId, str] = {}
+        self._lwd_connection_boots: dict[LwdConnectionId, str] = {}
         # Only connections whose data-plane links are ready open for service.
         # A refused build keeps the connection control-plane only; the next
         # detected increment retries that half.
@@ -808,9 +809,15 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         hello carried). The wakeup ordering guarantees this lands before
         any flight on the connection; a flight that still finds no pair is
         a wiring bug and fails loudly there. A new cloud incarnation also
-        restarts its DOWN seqno stream, so reset the receiver baseline here."""
+        restarts its DOWN seqno stream, so reset the receiver baseline here;
+        a retried registration from the same cloud boot must keep it."""
         connection = self._lwd_connection_of(peer)
-        self._lwd_down_recovery.reset(connection)
+        boots = getattr(self, "_lwd_connection_boots", None)
+        if boots is None:
+            boots = self._lwd_connection_boots = {}
+        if boots.get(connection) != boot_id:
+            self._lwd_down_recovery.reset(connection)
+        boots[connection] = boot_id
         self._lwd_connection_sessions[connection] = session_id
         lwd_register_scramble_peer(connection, session_id=session_id, boot_id=boot_id)
 
