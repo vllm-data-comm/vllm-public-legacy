@@ -18,7 +18,6 @@ from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     DIGEST_SIZE,
     HEADER_EDGE_ID,
     HEADER_PROBE_NONCE,
-    HEADER_USAGE_EXECUTION_TIMEOUT_MS,
 )
 
 
@@ -298,11 +297,17 @@ def test_gateway_posts_complete_url_and_recovers_fragmented_startup_content() ->
             "messages",
             "stream",
             "stream_options",
+            "lwd_edge_cloud",
         }
         assert kwargs["json"]["stream"] is True
         assert kwargs["json"]["stream_options"] == {"include_usage": True}
+        assert kwargs["json"]["lwd_edge_cloud"] == {
+            "block_size": 4,
+            "prompt_tokens": 8,
+            "usage_execution_timeout_ms": 1800000,
+        }
+        assert "X-Edge-Cloud-Block-Size" not in kwargs["headers"]
         assert HEADER_PROBE_NONCE not in kwargs["headers"]
-        assert kwargs["headers"][HEADER_USAGE_EXECUTION_TIMEOUT_MS] == "1800000"
         assert kwargs["headers"]["Authorization"] == "Bearer gateway-key"
         assert response.closed
 

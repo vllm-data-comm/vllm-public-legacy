@@ -27,12 +27,16 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_control import (
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_gateway_control import (
     create_lwd_gateway_control_app,
 )
+from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import mm_abi_header_value
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
+    DIGEST_SIZE,
     HEADER_CLOUD_ID,
     HEADER_EDGE_ID,
     HEADER_ENGINE_INDEX,
+    HEADER_MM_ABI,
     HEADER_PROBE_NONCE,
-    HEADER_USAGE_EXECUTION_TIMEOUT_MS,
+    HEADER_PROTOCOL,
+    PROTOCOL_VERSION_MM,
     LwdPrefixManifest,
     LwdProbeResult,
     LwdUsage,
@@ -434,10 +438,9 @@ def test_probe_result_requires_and_serializes_explicit_dp_identity() -> None:
     result = _result("r", 1, 0)
     headers = result.to_headers()
     message = result.to_control_message()
-    assert headers[HEADER_ENGINE_INDEX] == "0"
+    assert HEADER_ENGINE_INDEX not in headers
     assert message["engine_index"] == 0
     assert message["cloud_id"] == 0
-    assert LwdProbeResult.from_headers(headers) == result
     assert LwdProbeResult.from_control_message(message) == result
 
     missing_engine = {
@@ -448,11 +451,6 @@ def test_probe_result_requires_and_serializes_explicit_dp_identity() -> None:
     gateway_result = LwdProbeResult.from_gateway_control_message(missing_engine)
     assert gateway_result.engine_index is None
     assert "engine_index" not in gateway_result.to_control_message()
-    missing_cloud = {
-        key: value for key, value in headers.items() if key != HEADER_CLOUD_ID
-    }
-    with pytest.raises(ValueError, match="invalid integers"):
-        LwdProbeResult.from_headers(missing_cloud)
 
 
 def _http_request(request_id: str = "r") -> tuple[dict[str, str], dict[str, Any]]:
@@ -464,7 +462,11 @@ def _http_request(request_id: str = "r") -> tuple[dict[str, str], dict[str, Any]
         HEADER_CLOUD_ID: "0",
         HEADER_ENGINE_INDEX: "0",
     }
-    return headers, {"model": "test-model", "messages": manifest.to_messages()}
+    return headers, {
+        "model": "test-model",
+        "messages": manifest.to_messages(),
+        "lwd_edge_cloud": manifest.to_edge_cloud(),
+    }
 
 
 @pytest.mark.asyncio
@@ -536,7 +538,7 @@ async def test_activate_registers_before_headers_then_streams_real_usage(
 
     await publisher
     assert await registered is not None
-    assert response.headers[HEADER_ENGINE_INDEX] == "0"
+    assert HEADER_ENGINE_INDEX not in response.headers
     assert any('"completion_tokens":3' in frame for frame in frames)
     assert "".join(frames).endswith("data: [DONE]\n\n")
     assert bridge.registration("e2-r") is None
@@ -599,6 +601,7 @@ def _gateway_http_request(
         "messages": manifest.to_messages(),
         "stream": True,
         "stream_options": {"include_usage": True},
+        "lwd_edge_cloud": manifest.to_edge_cloud(),
     }
     return headers, body
 
@@ -750,6 +753,194 @@ async def test_gateway_rejects_extra_body_fields_and_does_not_mix_direct_routes(
 
 
 @pytest.mark.asyncio
+async def test_gateway_rejects_a_body_without_lwd_edge_cloud(
+    bridge_factory: BridgeFactory,
+) -> None:
+    bridge, command_queues, _ = bridge_factory(1)
+    app = create_lwd_gateway_control_app(bridge, cloud_id=0, dp_idx=0)
+    headers, body = _gateway_http_request()
+    del body["lwd_edge_cloud"]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cloud"
+    ) as client:
+        response = await client.post("/v1/chat/completions", headers=headers, json=body)
+
+    assert response.status_code == 400
+    assert command_queues[0].empty()
+    assert bridge.registration("e2-r") is None
+
+
+@pytest.mark.asyncio
+async def test_gateway_rejects_unknown_lwd_edge_cloud_fields(
+    bridge_factory: BridgeFactory,
+) -> None:
+    bridge, command_queues, _ = bridge_factory(1)
+    app = create_lwd_gateway_control_app(bridge, cloud_id=0, dp_idx=0)
+    headers, body = _gateway_http_request()
+    body["lwd_edge_cloud"]["hit_blocks"] = 1
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cloud"
+    ) as client:
+        response = await client.post("/v1/chat/completions", headers=headers, json=body)
+
+    assert response.status_code == 400
+    assert command_queues[0].empty()
+    assert bridge.registration("e2-r") is None
+
+
+@pytest.mark.asyncio
+async def test_direct_endpoints_reject_a_body_without_lwd_edge_cloud(
+    bridge_factory: BridgeFactory,
+) -> None:
+    bridge, command_queues, _ = bridge_factory(1)
+    app = create_lwd_cloud_control_app(bridge, cloud_id=0, dp_idx=0)
+    headers, body = _http_request()
+    del body["lwd_edge_cloud"]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cloud"
+    ) as client:
+        probe = await client.post("/v1/lwd/probe", headers=headers, json=body)
+        activate = await client.post("/v1/lwd/activate", headers=headers, json=body)
+
+    assert probe.status_code == 400
+    assert activate.status_code == 400
+    assert command_queues[0].empty()
+    assert bridge.registration("e2-r") is None
+
+
+@pytest.mark.asyncio
+async def test_direct_endpoints_reject_a_zero_usage_execution_budget(
+    bridge_factory: BridgeFactory,
+) -> None:
+    bridge, command_queues, _ = bridge_factory(1)
+    app = create_lwd_cloud_control_app(bridge, cloud_id=0, dp_idx=0)
+    headers, body = _http_request()
+    body["lwd_edge_cloud"]["usage_execution_timeout_ms"] = 0
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cloud"
+    ) as client:
+        probe = await client.post("/v1/lwd/probe", headers=headers, json=body)
+        activate = await client.post("/v1/lwd/activate", headers=headers, json=body)
+
+    assert probe.status_code == 400
+    assert activate.status_code == 400
+    assert command_queues[0].empty()
+    assert bridge.registration("e2-r") is None
+
+
+@pytest.mark.asyncio
+async def test_gateway_multimodal_v2_closes_without_an_mm_abi_response_header(
+    bridge_factory: BridgeFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "vllm.v1.lwd_control.control_cloud_scheduler.lwd_gateway_control."
+        "_USAGE_HEARTBEAT_INTERVAL",
+        0.01,
+    )
+    bridge, command_queues, event_queue = bridge_factory(1)
+    fingerprint = bytes(range(DIGEST_SIZE))
+    app = create_lwd_gateway_control_app(
+        bridge, cloud_id=0, dp_idx=0, processor_fingerprint=fingerprint
+    )
+    headers, body = _gateway_http_request()
+    headers[HEADER_PROTOCOL] = PROTOCOL_VERSION_MM
+    headers[HEADER_MM_ABI] = mm_abi_header_value(fingerprint)
+    expected = LwdUsage(prompt_tokens=16, completion_tokens=3, cached_tokens=16)
+
+    async def publish() -> None:
+        while command_queues[0].empty():
+            await asyncio.sleep(0)
+        command = command_queues[0].get_nowait()
+        registration = bridge.registration("e2-r")
+        assert registration is not None
+        _reply(event_queue, command["reply_key"], 0, _result("e2-r", 1))
+        await asyncio.sleep(0.025)
+        nonce = registration.prefix_nonce
+        event_queue.put(
+            _usage_event("e2-r", expected, prefix_nonce=nonce, kind="usage_start")
+        )
+        event_queue.put(_usage_event("e2-r", expected, prefix_nonce=nonce))
+
+    publisher = asyncio.create_task(publish())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cloud"
+    ) as client:
+        response = await client.post("/v1/chat/completions", headers=headers, json=body)
+    await publisher
+
+    assert response.status_code == 200
+    assert response.headers[HEADER_PROTOCOL] == PROTOCOL_VERSION_MM
+    assert HEADER_MM_ABI not in response.headers
+    frames = _sse_frames(response)
+    control = json.loads(_data_json(frames[0])["choices"][0]["delta"]["content"])
+    assert control["protocol"] == PROTOCOL_VERSION_MM
+    assert control["mm_abi"] == mm_abi_header_value(fingerprint)
+    assert _data_json(frames[-2])["usage"] == expected.to_openai_dict()
+    assert frames[-1] == "data: [DONE]"
+    assert bridge.registration("e2-r") is None
+
+
+@pytest.mark.asyncio
+async def test_direct_multimodal_v2_closes_without_an_mm_abi_response_header(
+    bridge_factory: BridgeFactory,
+) -> None:
+    bridge, command_queues, event_queue = bridge_factory(1)
+    fingerprint = bytes(range(DIGEST_SIZE))
+    app = create_lwd_cloud_control_app(
+        bridge, cloud_id=0, dp_idx=0, processor_fingerprint=fingerprint
+    )
+    transport = httpx.ASGITransport(app=app)
+    headers, body = _http_request()
+    headers[HEADER_PROTOCOL] = PROTOCOL_VERSION_MM
+    headers[HEADER_MM_ABI] = mm_abi_header_value(fingerprint)
+    expected = LwdUsage(prompt_tokens=16, completion_tokens=3, cached_tokens=16)
+
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://cloud"
+    ) as client:
+        probe_task = asyncio.create_task(
+            client.post("/v1/lwd/probe", headers=headers, json=body)
+        )
+        while command_queues[0].empty():
+            await asyncio.sleep(0)
+        command = command_queues[0].get_nowait()
+        _reply(event_queue, command["reply_key"], 0, _result("e2-r", 1))
+        probe = await probe_task
+
+        registered: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+
+        async def publish_usage() -> None:
+            while (registration := bridge.registration("e2-r")) is None:
+                await asyncio.sleep(0)
+            registered.set_result(registration)
+            event_queue.put(_usage_event("e2-r", expected, kind="usage_start"))
+            event_queue.put(_usage_event("e2-r", expected))
+
+        publisher = asyncio.create_task(publish_usage())
+        async with client.stream(
+            "POST", "/v1/lwd/activate", headers=headers, json=body
+        ) as activate:
+            assert activate.status_code == 200
+            frames = [frame async for frame in activate.aiter_text()]
+        await publisher
+
+    assert probe.status_code == 200
+    assert probe.headers[HEADER_PROTOCOL] == PROTOCOL_VERSION_MM
+    assert HEADER_MM_ABI not in probe.headers
+    control = probe.json()
+    assert control["protocol"] == PROTOCOL_VERSION_MM
+    assert control["mm_abi"] == mm_abi_header_value(fingerprint)
+    assert control["request_id"] == "r"
+    assert activate.headers[HEADER_PROTOCOL] == PROTOCOL_VERSION_MM
+    assert HEADER_MM_ABI not in activate.headers
+    assert await registered is not None
+    assert any('"completion_tokens":3' in frame for frame in frames)
+    assert "".join(frames).endswith("data: [DONE]\n\n")
+    assert bridge.registration("e2-r") is None
+
+
+@pytest.mark.asyncio
 async def test_gateway_wrong_dp_usage_settles_as_unavailable(
     bridge_factory: BridgeFactory,
 ) -> None:
@@ -850,7 +1041,7 @@ async def test_gateway_forwards_request_execution_timeout(
     bridge, command_queues, event_queue = bridge_factory(1)
     app = create_lwd_gateway_control_app(bridge, cloud_id=0, dp_idx=0)
     headers, body = _gateway_http_request()
-    headers[HEADER_USAGE_EXECUTION_TIMEOUT_MS] = "999000"
+    body["lwd_edge_cloud"]["usage_execution_timeout_ms"] = 999000
     expected = LwdUsage(prompt_tokens=16, completion_tokens=3, cached_tokens=16)
     observed: dict[str, Any] = {}
 
@@ -887,7 +1078,25 @@ async def test_gateway_rejects_zero_request_execution_timeout(
     bridge, command_queues, _ = bridge_factory(1)
     app = create_lwd_gateway_control_app(bridge, cloud_id=0, dp_idx=0)
     headers, body = _gateway_http_request()
-    headers[HEADER_USAGE_EXECUTION_TIMEOUT_MS] = "0"
+    body["lwd_edge_cloud"]["usage_execution_timeout_ms"] = 0
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cloud"
+    ) as client:
+        response = await client.post("/v1/chat/completions", headers=headers, json=body)
+
+    assert response.status_code == 400
+    assert command_queues[0].empty()
+    assert bridge.registration("e2-r") is None
+
+
+@pytest.mark.asyncio
+async def test_gateway_rejects_an_out_of_range_usage_execution_budget(
+    bridge_factory: BridgeFactory,
+) -> None:
+    bridge, command_queues, _ = bridge_factory(1)
+    app = create_lwd_gateway_control_app(bridge, cloud_id=0, dp_idx=0)
+    headers, body = _gateway_http_request()
+    body["lwd_edge_cloud"]["usage_execution_timeout_ms"] = 10**312
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://cloud"
     ) as client:

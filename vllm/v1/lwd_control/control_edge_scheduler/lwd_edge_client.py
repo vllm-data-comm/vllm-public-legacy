@@ -18,6 +18,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import (
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     DIGEST_SIZE,
+    EDGE_CLOUD_FIELD,
     HEADER_CLOUD_ID,
     HEADER_EDGE_ID,
     HEADER_ENGINE_INDEX,
@@ -134,6 +135,7 @@ class LwdEdgePrefixClient:
         model: str | None = None,
         multimodal: bool = False,
         api_key: str | None = None,
+        usage_execution_timeout_ms: int | None = None,
     ) -> tuple[dict[str, str], dict[str, Any]]:
         headers = manifest.to_headers()
         if multimodal:
@@ -166,6 +168,7 @@ class LwdEdgePrefixClient:
             "messages": manifest.to_messages(),
             "stream": True,
             "stream_options": {"include_usage": True},
+            EDGE_CLOUD_FIELD: manifest.to_edge_cloud(usage_execution_timeout_ms),
         }
         if model is not None:
             body["model"] = model

@@ -164,7 +164,7 @@ def test_static_edge_share_scheduler_keeps_client_index_routing() -> None:
     assert _scheduler_request_identity(config) == 7
 
 
-def test_named_cloud_and_edge_survive_prefix_protocol_round_trips() -> None:
+def test_named_cloud_and_edge_survive_the_control_message_round_trip() -> None:
     prefix = _load_prefix()
     result = prefix.LwdProbeResult(
         request_id="r",
@@ -179,12 +179,8 @@ def test_named_cloud_and_edge_survive_prefix_protocol_round_trips() -> None:
     message = prefix.LwdProbeResult.from_gateway_control_message(
         result.to_control_message()
     )
-    headers = prefix.LwdProbeResult.from_headers(
-        result.to_headers(), named_identities=True
-    )
     _, _, adapter = load_link_modules()
     assert message == result
-    assert headers == result
     assert adapter.parse_lwd_identity_header("edge-a", named=True) == "edge-a"
     assert adapter.parse_lwd_identity_header("7", named=True) == "7"
     assert adapter.parse_lwd_identity_header("7", named=False) == 7

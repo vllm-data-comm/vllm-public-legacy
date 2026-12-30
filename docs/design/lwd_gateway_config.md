@@ -109,9 +109,18 @@ flowchart LR
 
 Edge 收到并完整校验启动消息后才准入和发送 `RequestNotify`。启动后后台持续读取 usage；abort 或同 ID 重提不取消已建立的 drain。应答 Cloud/DP、RequestNotify 目标、实际运行 DP 和发布 usage 的 DP 必须一致。
 
-请求体严格只有 `model/messages/stream/stream_options`，内部请求固定 `stream=true`、`include_usage=true`。握手只依赖 SSE content，不依赖网关是否透传响应头。
+请求体严格只有 `model/messages/stream/stream_options` 加一个 `lwd_edge_cloud` 对象，内部请求固定 `stream=true`、`include_usage=true`。`lwd_edge_cloud` 携带描述摘要链的 `block_size`、`prompt_tokens` 以及可选的 `usage_execution_timeout_ms`，出现未知字段或非整数直接 400。握手只依赖 SSE content，不依赖网关是否透传响应头。
 
-网关模式的 usage 等待分为两个独立阶段：固定 30 秒的 `RequestNotify/usage_start` 接入等待，以及收到 `usage_start` 后重新开始计算的基础 600 秒执行期限。Edge 按 `600 + max_tokens` 秒为单请求预留执行预算（保守按最低 1 token/s），通过 `X-Lwd-Usage-Execution-Timeout-Ms` 发送，Cloud 按该值设置执行等待期限，不另设统一硬上限。`sampling_params` 缺失或 `max_tokens=None` 时与 `RequestNotify` 使用同一默认值（当前为 16），对应预算为 616 秒。直连模式保持原行为：只限制接入等待，收到 `usage_start` 后不设置执行总超时。
+部署约束：`lwd_edge_cloud` 不在网关 ai-proxy 的 OpenAI 请求 schema（`chatCompletionRequest`）里，凡是会让 ai-proxy 重建请求体的配置都不能用于承载边云流量的路由：
+
+- `responseJsonSchema`：openai provider 会 decode→re-marshal 请求体，丢掉未知字段；
+- `mergeConsecutiveMessages`：同样重建请求体，并且会把连续 `role=user` 的摘要链合并成一条消息，协议直接失效；
+- `contextCleanupCommands`：命中清理命令时重建请求体；
+- 非 OpenAI 兼容上游：provider 转换会按目标 schema 重建请求体。
+
+上述任一情况都会让 Cloud 侧以 400 拒绝请求。
+
+网关模式的 usage 等待分为两个独立阶段：固定 30 秒的 `RequestNotify/usage_start` 接入等待，以及收到 `usage_start` 后重新开始计算的基础 600 秒执行期限。Edge 按 `600 + max_tokens` 秒为单请求预留执行预算（保守按最低 1 token/s），通过请求体的 `lwd_edge_cloud.usage_execution_timeout_ms` 发送，Cloud 按该值设置执行等待期限，不另设统一硬上限。`sampling_params` 缺失或 `max_tokens=None` 时与 `RequestNotify` 使用同一默认值（当前为 16），对应预算为 616 秒。直连模式保持原行为：只限制接入等待，收到 `usage_start` 后不设置执行总超时。
 
 ## 代码边界
 

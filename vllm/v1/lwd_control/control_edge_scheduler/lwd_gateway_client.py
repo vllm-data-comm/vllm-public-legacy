@@ -16,7 +16,6 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_client import (
     _iter_sse_data,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
-    HEADER_USAGE_EXECUTION_TIMEOUT_MS,
     LWD_REQUEST_EXECUTION_PER_TOKEN_S,
     LWD_REQUEST_EXECUTION_TIMEOUT_S,
     LwdPrefixManifest,
@@ -54,6 +53,7 @@ class LwdGatewayClient(LwdEdgePrefixClient):
         model: str,
         multimodal: bool = False,
         api_key: str | None = None,
+        usage_execution_timeout_ms: int,
     ) -> tuple[dict[str, str], dict[str, Any]]:
         headers, body = self.build_control_request(
             manifest,
@@ -61,6 +61,7 @@ class LwdGatewayClient(LwdEdgePrefixClient):
             model=model,
             multimodal=multimodal,
             api_key=api_key,
+            usage_execution_timeout_ms=usage_execution_timeout_ms,
         )
         headers["Accept"] = "text/event-stream"
         return headers, body
@@ -88,9 +89,7 @@ class LwdGatewayClient(LwdEdgePrefixClient):
             model=model,
             multimodal=multimodal,
             api_key=api_key,
-        )
-        headers[HEADER_USAGE_EXECUTION_TIMEOUT_MS] = str(
-            self._usage_execution_timeout_ms(max_tokens)
+            usage_execution_timeout_ms=self._usage_execution_timeout_ms(max_tokens),
         )
         response = await self._post_url(self._control_url, session, headers, body)
         if response.status != 200:

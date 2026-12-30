@@ -688,10 +688,7 @@ def create_lwd_cloud_control_app(
         )
         protocol = PROTOCOL_VERSION_MM if mm_abi is not None else PROTOCOL_VERSION
         control_message = result.to_control_message(protocol, mm_abi)
-        headers_out = result.to_headers()
-        headers_out[HEADER_PROTOCOL] = protocol
-        if mm_abi is not None:
-            headers_out[HEADER_MM_ABI] = mm_abi
+        headers_out = result.to_headers(protocol)
         return JSONResponse(control_message, headers=headers_out)
 
     @app.post("/v1/lwd/activate")
@@ -743,13 +740,9 @@ def create_lwd_cloud_control_app(
         headers_out = {
             HEADER_PROTOCOL: protocol,
             HEADER_REQUEST_ID: display_id,
-            HEADER_CLOUD_ID: str(cloud_id),
-            HEADER_ENGINE_INDEX: str(dp_idx),
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
         }
-        if mm_abi is not None:
-            headers_out[HEADER_MM_ABI] = mm_abi
         return StreamingResponse(
             events(), media_type="text/event-stream", headers=headers_out
         )

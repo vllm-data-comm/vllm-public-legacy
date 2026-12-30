@@ -383,7 +383,7 @@ def test_named_dynamic_http_identities_use_the_same_request_namespace(
                         control_module.HEADER_ENGINE_INDEX: "0",
                         control_module.HEADER_PROBE_NONCE: "7",
                     },
-                    json={"messages": []},
+                    json={"messages": [], "lwd_edge_cloud": prefix.to_edge_cloud()},
                 )
             )
             while command_queue.empty():

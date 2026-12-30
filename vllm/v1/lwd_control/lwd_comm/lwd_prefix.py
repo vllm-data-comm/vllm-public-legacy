@@ -5,10 +5,14 @@
 """Wire protocol for privacy-preserving edge-cloud prefix negotiation.
 
 Derived from the reference branch's ``edge_cloud/prefix_protocol.py``; class
-names are renamed to the local ``Lwd*`` convention, logic unchanged.  The
-protocol intentionally uses ordinary OpenAI chat messages and response
-headers so an unmodified OpenAI-compatible gateway can forward and account
-for the internal request while the prompt stays on the edge.
+names are renamed to the local ``Lwd*`` convention.  The protocol keeps the
+request an ordinary OpenAI chat completion: the digest chain travels in
+``messages`` and the block size, prompt length and optional usage execution
+budget in a ``lwd_edge_cloud`` body object, so an OpenAI-compatible gateway
+can forward and account for the internal request while the prompt stays on
+the edge.  Responses carry the startup control message in SSE content;
+response headers only echo the protocol, the request id and the prefix hit
+count.
 """
 
 from __future__ import annotations
@@ -52,28 +56,23 @@ tenant_key_file before production use.
 HEADER_PROTOCOL = "X-Edge-Cloud-Protocol"
 HEADER_REQUEST_ID = "X-Edge-Cloud-Request-ID"
 HEADER_EDGE_ID = "X-Edge-Cloud-Edge-Id"
-HEADER_INSTANCE_ID = "X-Edge-Cloud-Instance-ID"
-HEADER_BLOCK_SIZE = "X-Edge-Cloud-Block-Size"
 HEADER_HIT_BLOCKS = "X-Edge-Cloud-Prefix-Hit-Blocks"
-HEADER_HIT_TOKENS = "X-Edge-Cloud-Prefix-Hit-Tokens"
-HEADER_ALIGNMENT_TOKENS = "X-Edge-Cloud-Alignment-Tokens"
 HEADER_MM_ABI = "X-Edge-Cloud-MM-ABI"
 HEADER_CLOUD_ID = "X-Edge-Cloud-Cloud-Id"
-HEADER_PROMPT_TOKENS = "X-Edge-Cloud-Prompt-Tokens"
 HEADER_ENGINE_INDEX = "X-Edge-Cloud-Engine-Index"
 HEADER_PROBE_NONCE = "X-Lwd-Probe-Nonce"
-HEADER_USAGE_EXECUTION_TIMEOUT_MS = "X-Lwd-Usage-Execution-Timeout-Ms"
 
-_PROBE_RESULT_HEADERS = {
-    "request_id": HEADER_REQUEST_ID,
-    "instance_id": HEADER_INSTANCE_ID,
-    "block_size": HEADER_BLOCK_SIZE,
-    "hit_blocks": HEADER_HIT_BLOCKS,
-    "hit_tokens": HEADER_HIT_TOKENS,
-    "alignment_tokens": HEADER_ALIGNMENT_TOKENS,
-    "cloud_id": HEADER_CLOUD_ID,
-    "engine_index": HEADER_ENGINE_INDEX,
+EDGE_CLOUD_FIELD = "lwd_edge_cloud"
+_EDGE_CLOUD_FIELD_MINIMUMS = {
+    "block_size": 1,
+    "prompt_tokens": 0,
+    "usage_execution_timeout_ms": 1,
 }
+_EDGE_CLOUD_FIELD_MAXIMUM = 2**63 - 1
+"""Largest accepted value: the int64 range both the cloud and a gateway can
+represent, so an out-of-range budget fails as a bad request instead of
+overflowing the float conversion of the execution timeout."""
+_EDGE_CLOUD_REQUIRED_FIELDS = ("block_size", "prompt_tokens")
 
 _FULL_BLOCK_DOMAIN = b"\x01"
 _TAIL_BLOCK_DOMAIN = b"\x02"
@@ -115,11 +114,38 @@ def decode_digest(value: str) -> bytes:
     return digest
 
 
-def _parse_ascii_decimal(name: str, value: str) -> int:
-    """Parse a non-negative ASCII decimal header without int() extensions."""
-    if not isinstance(value, str) or not (value.isascii() and value.isdecimal()):
-        raise ValueError(f"{name} must be a non-negative ASCII decimal integer")
-    return int(value)
+def parse_edge_cloud_options(body: Mapping[str, Any]) -> dict[str, int]:
+    """Read the edge-cloud options object of an OpenAI request body.
+
+    The manifest's block size and prompt length travel next to the digest
+    chain they describe. Unknown fields are rejected so a gateway that
+    rewrites the object cannot silently drop or invent protocol data, and
+    every field carries its own lower bound so the gateway and direct cloud
+    paths reject the same values."""
+    raw = body.get(EDGE_CLOUD_FIELD)
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"request body must carry an {EDGE_CLOUD_FIELD} object")
+    unknown = sorted(
+        str(name) for name in raw if name not in _EDGE_CLOUD_FIELD_MINIMUMS
+    )
+    if unknown:
+        raise ValueError(f"{EDGE_CLOUD_FIELD} has unknown fields: {unknown}")
+    options: dict[str, int] = {}
+    for name, value in raw.items():
+        minimum = _EDGE_CLOUD_FIELD_MINIMUMS[name]
+        if type(value) is not int or value < minimum:
+            raise ValueError(
+                f"{EDGE_CLOUD_FIELD}.{name} must be an integer >= {minimum}"
+            )
+        if value > _EDGE_CLOUD_FIELD_MAXIMUM:
+            raise ValueError(
+                f"{EDGE_CLOUD_FIELD}.{name} must be <= {_EDGE_CLOUD_FIELD_MAXIMUM}"
+            )
+        options[name] = value
+    for name in _EDGE_CLOUD_REQUIRED_FIELDS:
+        if name not in options:
+            raise ValueError(f"{EDGE_CLOUD_FIELD}.{name} is required")
+    return options
 
 
 def _encode_tokens(token_ids: Sequence[int]) -> bytes:
@@ -183,17 +209,40 @@ class LwdPrefixManifest:
         return messages
 
     def to_headers(self) -> dict[str, str]:
-        """Return headers required by the edge-to-cloud request protocol.
+        """Headers of the edge-to-cloud request: protocol and request id.
 
-        ``prompt_tokens`` travels only in headers because gateway DTO
-        conversion strips non-standard body fields. It is therefore part of
-        the manifest rather than caller-supplied metadata."""
+        Everything that describes the digest chain travels in the body's
+        ``lwd_edge_cloud`` object."""
         return {
             HEADER_PROTOCOL: PROTOCOL_VERSION,
             HEADER_REQUEST_ID: self.request_id,
-            HEADER_BLOCK_SIZE: str(self.block_size),
-            HEADER_PROMPT_TOKENS: str(self.prompt_tokens),
         }
+
+    def to_edge_cloud(
+        self, usage_execution_timeout_ms: int | None = None
+    ) -> dict[str, int]:
+        """The ``lwd_edge_cloud`` body object describing this manifest."""
+        options = {
+            "block_size": self.block_size,
+            "prompt_tokens": self.prompt_tokens,
+        }
+        if usage_execution_timeout_ms is not None:
+            minimum = _EDGE_CLOUD_FIELD_MINIMUMS["usage_execution_timeout_ms"]
+            if (
+                type(usage_execution_timeout_ms) is not int
+                or usage_execution_timeout_ms < minimum
+            ):
+                raise ValueError(
+                    f"{EDGE_CLOUD_FIELD}.usage_execution_timeout_ms must be an "
+                    f"integer >= {minimum}"
+                )
+            if usage_execution_timeout_ms > _EDGE_CLOUD_FIELD_MAXIMUM:
+                raise ValueError(
+                    f"{EDGE_CLOUD_FIELD}.usage_execution_timeout_ms must be <= "
+                    f"{_EDGE_CLOUD_FIELD_MAXIMUM}"
+                )
+            options["usage_execution_timeout_ms"] = usage_execution_timeout_ms
+        return options
 
     @classmethod
     def from_openai_request(
@@ -211,12 +260,7 @@ class LwdPrefixManifest:
         if protocol != PROTOCOL_VERSION:
             raise ValueError(f"unsupported edge-cloud protocol {protocol!r}")
         request_id = required_header(HEADER_REQUEST_ID)
-        try:
-            block_size = _parse_ascii_decimal(
-                HEADER_BLOCK_SIZE, required_header(HEADER_BLOCK_SIZE)
-            )
-        except ValueError as exc:
-            raise ValueError("edge-cloud block size must be an integer") from exc
+        options = parse_edge_cloud_options(body)
 
         messages = body.get("messages")
         if not isinstance(messages, list):
@@ -240,20 +284,10 @@ class LwdPrefixManifest:
             else:
                 raise ValueError("message content is not an edge-cloud hash")
 
-        # Read prompt_tokens only from headers because gateways may strip
-        # non-standard body fields. Require strict ASCII decimal digits:
-        # int() also accepts signs, whitespace, underscores, and non-ASCII
-        # digits, which would weaken manifest length/hash consistency checks.
-        prompt_tokens_raw = normalized_headers.get(HEADER_PROMPT_TOKENS.lower())
-        if prompt_tokens_raw is None:
-            raise ValueError(f"missing required header {HEADER_PROMPT_TOKENS}")
-        if not (prompt_tokens_raw.isascii() and prompt_tokens_raw.isdecimal()):
-            raise ValueError(f"{HEADER_PROMPT_TOKENS} must be a non-negative integer")
-        prompt_tokens_value = int(prompt_tokens_raw)
         return cls(
             request_id=request_id,
-            prompt_tokens=prompt_tokens_value,
-            block_size=block_size,
+            prompt_tokens=options["prompt_tokens"],
+            block_size=options["block_size"],
             full_block_hashes=tuple(full_hashes),
             tail_hash=tail_hash,
         )
@@ -491,10 +525,15 @@ class LwdProbeResult:
             fields["cloud_id"] = self.cloud_id
         return fields
 
-    def to_headers(self) -> dict[str, str]:
-        return {HEADER_PROTOCOL: PROTOCOL_VERSION} | {
-            _PROBE_RESULT_HEADERS[name]: str(value)
-            for name, value in self._wire_fields().items()
+    def to_headers(self, protocol: str = PROTOCOL_VERSION) -> dict[str, str]:
+        """Response headers: request correlation and the prefix hit count.
+
+        Every other field travels in the startup control message; a gateway
+        only needs the hit count before the body arrives."""
+        return {
+            HEADER_PROTOCOL: protocol,
+            HEADER_REQUEST_ID: self.request_id,
+            HEADER_HIT_BLOCKS: str(self.hit_blocks),
         }
 
     def to_control_message(
@@ -576,53 +615,6 @@ class LwdProbeResult:
             engine_index=engine_index,
             cloud_membership=cloud_membership,
         )
-
-    @classmethod
-    def from_headers(
-        cls, headers: Mapping[str, str], *, named_identities: bool = False
-    ) -> LwdProbeResult:
-        """Parse direct-DP headers; gateway handshakes use content instead."""
-        values = {k.lower(): v for k, v in headers.items()}
-
-        def required(name: str) -> str:
-            try:
-                return values[name.lower()]
-            except KeyError as exc:
-                raise ValueError(f"missing required header {name}") from exc
-
-        if required(HEADER_PROTOCOL) != PROTOCOL_VERSION:
-            raise ValueError("unsupported edge-cloud protocol")
-        try:
-            alignment_raw = values.get(HEADER_ALIGNMENT_TOKENS.lower(), "0")
-            return cls(
-                request_id=required(HEADER_REQUEST_ID),
-                instance_id=required(HEADER_INSTANCE_ID),
-                block_size=_parse_ascii_decimal(
-                    HEADER_BLOCK_SIZE, required(HEADER_BLOCK_SIZE)
-                ),
-                hit_blocks=_parse_ascii_decimal(
-                    HEADER_HIT_BLOCKS, required(HEADER_HIT_BLOCKS)
-                ),
-                hit_tokens=_parse_ascii_decimal(
-                    HEADER_HIT_TOKENS, required(HEADER_HIT_TOKENS)
-                ),
-                # Older clouds omit alignment; zero means no re-chunking.
-                alignment_tokens=_parse_ascii_decimal(
-                    HEADER_ALIGNMENT_TOKENS, alignment_raw
-                ),
-                cloud_id=(
-                    required(HEADER_CLOUD_ID)
-                    if named_identities
-                    else _parse_ascii_decimal(
-                        HEADER_CLOUD_ID, required(HEADER_CLOUD_ID)
-                    )
-                ),
-                engine_index=_parse_ascii_decimal(
-                    HEADER_ENGINE_INDEX, required(HEADER_ENGINE_INDEX)
-                ),
-            )
-        except ValueError as exc:
-            raise ValueError("cloud prefix result contains invalid integers") from exc
 
 
 @dataclass(frozen=True)

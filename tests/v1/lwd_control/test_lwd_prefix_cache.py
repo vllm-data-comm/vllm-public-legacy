@@ -34,13 +34,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import (
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     DIGEST_SIZE,
-    HEADER_ALIGNMENT_TOKENS,
-    HEADER_BLOCK_SIZE,
-    HEADER_CLOUD_ID,
-    HEADER_ENGINE_INDEX,
     HEADER_HIT_BLOCKS,
-    HEADER_HIT_TOKENS,
-    HEADER_INSTANCE_ID,
     HEADER_PROTOCOL,
     HEADER_REQUEST_ID,
     PROTOCOL_VERSION,
@@ -49,6 +43,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     LwdPrefixManifest,
     LwdProbeResult,
     encode_digest,
+    parse_edge_cloud_options,
 )
 
 
@@ -421,7 +416,7 @@ def test_cloud_scheduler_keeps_sparse_retention_config(
     assert kv_cache_config.prefix_cache_retention_interval == 0
 
 
-def test_probe_result_wire_shapes_share_the_same_fields() -> None:
+def test_probe_result_wire_shapes() -> None:
     result = LwdProbeResult(
         request_id="r",
         instance_id="cloud-0",
@@ -436,13 +431,12 @@ def test_probe_result_wire_shapes_share_the_same_fields() -> None:
     assert result.to_headers() == {
         HEADER_PROTOCOL: PROTOCOL_VERSION,
         HEADER_REQUEST_ID: "r",
-        HEADER_INSTANCE_ID: "cloud-0",
-        HEADER_BLOCK_SIZE: "16",
         HEADER_HIT_BLOCKS: "2",
-        HEADER_HIT_TOKENS: "32",
-        HEADER_ALIGNMENT_TOKENS: "128",
-        HEADER_CLOUD_ID: "1",
-        HEADER_ENGINE_INDEX: "2",
+    }
+    assert result.to_headers(PROTOCOL_VERSION_MM) == {
+        HEADER_PROTOCOL: PROTOCOL_VERSION_MM,
+        HEADER_REQUEST_ID: "r",
+        HEADER_HIT_BLOCKS: "2",
     }
     message = result.to_control_message()
     assert message == {
@@ -457,7 +451,6 @@ def test_probe_result_wire_shapes_share_the_same_fields() -> None:
         "cloud_id": 1,
         "engine_index": 2,
     }
-    assert LwdProbeResult.from_headers(result.to_headers()) == result
     assert LwdProbeResult.from_control_message(message) == result
 
 
@@ -683,3 +676,80 @@ def test_entries_expose_the_creation_time_for_orphan_reconciliation() -> None:
     reservations.release("r")
 
     assert reservations.entries() == {}
+
+
+def test_manifest_carries_its_options_in_the_body_object() -> None:
+    """Block size and prompt length describe the digest chain, so they travel
+    next to it; the request headers keep only protocol and request id."""
+    manifest = _manifest(block_size=16, prompt_tokens=64)
+
+    assert manifest.to_headers() == {
+        HEADER_PROTOCOL: PROTOCOL_VERSION,
+        HEADER_REQUEST_ID: "r",
+    }
+    assert manifest.to_edge_cloud() == {"block_size": 16, "prompt_tokens": 64}
+    assert manifest.to_edge_cloud(1800000) == {
+        "block_size": 16,
+        "prompt_tokens": 64,
+        "usage_execution_timeout_ms": 1800000,
+    }
+    body = {
+        "messages": manifest.to_messages(),
+        "lwd_edge_cloud": manifest.to_edge_cloud(),
+    }
+
+    assert parse_edge_cloud_options(body) == {"block_size": 16, "prompt_tokens": 64}
+    assert manifest.to_edge_cloud(2**63 - 1)["usage_execution_timeout_ms"] == 2**63 - 1
+
+    for budget in (0, -1, True, 2**63):
+        with pytest.raises(ValueError, match="usage_execution_timeout_ms"):
+            manifest.to_edge_cloud(budget)
+
+
+def test_edge_cloud_options_reject_malformed_objects() -> None:
+    valid = {"block_size": 16, "prompt_tokens": 64}
+
+    assert parse_edge_cloud_options({"lwd_edge_cloud": valid}) == valid
+
+    for body, message in (
+        ({}, "must carry an lwd_edge_cloud object"),
+        ({"lwd_edge_cloud": []}, "must carry an lwd_edge_cloud object"),
+        ({"lwd_edge_cloud": {"block_size": 16}}, "prompt_tokens is required"),
+        ({"lwd_edge_cloud": {"prompt_tokens": 64}}, "block_size is required"),
+        ({"lwd_edge_cloud": {**valid, "hit_blocks": 1}}, "unknown fields"),
+        ({"lwd_edge_cloud": {1: 2}}, "unknown fields"),
+        (
+            {"lwd_edge_cloud": {**valid, "block_size": "16"}},
+            "block_size must be an integer >= 1",
+        ),
+        (
+            {"lwd_edge_cloud": {**valid, "block_size": 0}},
+            "block_size must be an integer >= 1",
+        ),
+        (
+            {"lwd_edge_cloud": {**valid, "prompt_tokens": True}},
+            "prompt_tokens must be an integer >= 0",
+        ),
+        (
+            {"lwd_edge_cloud": {**valid, "prompt_tokens": -1}},
+            "prompt_tokens must be an integer >= 0",
+        ),
+        (
+            {"lwd_edge_cloud": {**valid, "usage_execution_timeout_ms": 0}},
+            "usage_execution_timeout_ms must be an integer >= 1",
+        ),
+        (
+            {"lwd_edge_cloud": {**valid, "usage_execution_timeout_ms": True}},
+            "usage_execution_timeout_ms must be an integer >= 1",
+        ),
+        (
+            {"lwd_edge_cloud": {**valid, "usage_execution_timeout_ms": 2**63}},
+            "usage_execution_timeout_ms must be <= 9223372036854775807",
+        ),
+        (
+            {"lwd_edge_cloud": {**valid, "block_size": 2**63}},
+            "block_size must be <= 9223372036854775807",
+        ),
+    ):
+        with pytest.raises(ValueError, match=message):
+            parse_edge_cloud_options(body)

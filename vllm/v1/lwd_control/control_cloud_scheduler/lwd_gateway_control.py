@@ -24,7 +24,6 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_control import (
     LwdCloudControlBridge,
     _LwdUsageRegistration,
     _negotiate_lwd_protocol_headers,
-    _required_decimal_header,
     _required_identity_header,
     _sse_data,
     _validate_cloud_dp_identity,
@@ -32,14 +31,14 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_control import (
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import wrap_req_id
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import mm_abi_header_value
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
+    EDGE_CLOUD_FIELD,
     HEADER_EDGE_ID,
-    HEADER_MM_ABI,
     HEADER_PROTOCOL,
-    HEADER_USAGE_EXECUTION_TIMEOUT_MS,
     LWD_REQUEST_EXECUTION_TIMEOUT_S,
     PROTOCOL_VERSION,
     PROTOCOL_VERSION_MM,
     LwdPrefixManifest,
+    parse_edge_cloud_options,
 )
 
 _USAGE_HEARTBEAT_INTERVAL = 10.0
@@ -91,16 +90,10 @@ def _startup_frames(
     )
 
 
-def _parse_usage_execution_timeout(headers: Mapping[str, str]) -> float:
-    normalized = {k.lower(): v for k, v in headers.items()}
-    raw = normalized.get(HEADER_USAGE_EXECUTION_TIMEOUT_MS.lower())
-    if raw is None:
+def _parse_usage_execution_timeout(body: Mapping[str, Any]) -> float:
+    timeout_ms = parse_edge_cloud_options(body).get("usage_execution_timeout_ms")
+    if timeout_ms is None:
         return LWD_REQUEST_EXECUTION_TIMEOUT_S
-    timeout_ms = _required_decimal_header(normalized, HEADER_USAGE_EXECUTION_TIMEOUT_MS)
-    if timeout_ms == 0:
-        raise ValueError(
-            f"{HEADER_USAGE_EXECUTION_TIMEOUT_MS} must be a positive integer"
-        )
     return timeout_ms / 1000
 
 
@@ -188,10 +181,10 @@ def create_lwd_gateway_control_app(
         if not isinstance(body, Mapping):
             raise ValueError("request body must be a JSON object")
         required_fields = {"model", "messages", "stream", "stream_options"}
-        if set(body) != required_fields:
+        if set(body) != required_fields | {EDGE_CLOUD_FIELD}:
             raise ValueError(
-                "request body must contain exactly model, messages, stream "
-                "and stream_options"
+                "request body must contain exactly model, messages, stream, "
+                f"stream_options and {EDGE_CLOUD_FIELD}"
             )
         if body.get("stream") is not True:
             raise ValueError("edge-cloud requests must set stream=true")
@@ -223,7 +216,7 @@ def create_lwd_gateway_control_app(
         manifest = dataclass_replace(
             manifest, request_id=wrap_req_id(edge_id, display_request_id)
         )
-        execution_timeout = _parse_usage_execution_timeout(headers_lc)
+        execution_timeout = _parse_usage_execution_timeout(body)
         return manifest, body, display_request_id, mm_abi_header, execution_timeout
 
     def membership_unavailable() -> JSONResponse | None:
@@ -316,12 +309,9 @@ def create_lwd_gateway_control_app(
             finally:
                 bridge.release(manifest.request_id, registration)
 
-        headers_out = result.to_headers()
-        headers_out[HEADER_PROTOCOL] = protocol
+        headers_out = result.to_headers(protocol)
         headers_out["Cache-Control"] = "no-cache"
         headers_out["X-Accel-Buffering"] = "no"
-        if mm_abi is not None:
-            headers_out[HEADER_MM_ABI] = mm_abi
         return StreamingResponse(
             events(), media_type="text/event-stream", headers=headers_out
         )
