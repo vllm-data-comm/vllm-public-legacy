@@ -695,6 +695,11 @@ def test_gpu_edge_worker_delegates_dynamic_host_connection_lifecycle() -> None:
             ("abort", target, str(error))
         ),
     )
+    worker.model_runner = types.SimpleNamespace(
+        lwd_reset_up_send_state=lambda target: events.append(
+            ("reset_up_send_state", target)
+        )
+    )
 
     assert worker.lwd_build_runtime_connection(connection) is True
     assert worker.lwd_wait_runtime_connection(connection.connection_id, 2.5) == (
@@ -704,6 +709,7 @@ def test_gpu_edge_worker_delegates_dynamic_host_connection_lifecycle() -> None:
     assert worker.lwd_remove_runtime_connection(connection.connection_id) is True
     assert events == [
         ("reset", connection.connection_id),
+        ("reset_up_send_state", connection.connection_id),
         (
             "abort",
             connection.connection_id,
@@ -713,12 +719,12 @@ def test_gpu_edge_worker_delegates_dynamic_host_connection_lifecycle() -> None:
 
     host.has_io = False
     assert worker.lwd_remove_runtime_connection(connection.connection_id) is None
-    assert len(events) == 2
+    assert len(events) == 3
 
     tensor_rank = 1
     assert worker.lwd_build_runtime_connection(connection) is None
     assert worker.lwd_wait_runtime_connection(connection.connection_id, 2.5) is None
-    assert len(events) == 2
+    assert len(events) == 3
 
 
 @pytest.mark.parametrize(

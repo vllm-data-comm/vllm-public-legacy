@@ -103,6 +103,7 @@ class LwdEdgeWorker(Worker):
         result = lwd_host_channels.lwd_add_runtime_connection(conn)
         if result is True:
             self.comm_service.reset_connection(conn.connection_id)
+            self.model_runner.lwd_reset_up_send_state(conn.connection_id)
         return result
 
     def lwd_wait_runtime_connection(
