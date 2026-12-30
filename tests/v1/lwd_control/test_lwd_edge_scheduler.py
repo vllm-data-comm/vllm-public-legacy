@@ -6,11 +6,14 @@
 
 from __future__ import annotations
 
+import logging
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from vllm.config.lwd import LwdConnectionId
 from vllm.config.multimodal import MultiModalConfig
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.sampling_params import SamplingParams
@@ -117,6 +120,7 @@ def _prefix_scheduler() -> LwdEdgeScheduler:
     scheduler = object.__new__(LwdEdgeScheduler)
     scheduler._lwd_prefix_hash_block_size = 0
     scheduler._lwd_prefix_hits = {}
+    scheduler._lwd_settle_cause = {}
     return scheduler
 
 
@@ -167,6 +171,7 @@ def test_settle_drops_a_pending_prefix_hit() -> None:
     scheduler._lwd_settle_request(request.request_id)
 
     assert scheduler._lwd_prefix_hits == {}
+    assert scheduler._lwd_settle_cause[request.request_id][0] == "settle"
 
 
 def _delivery_scheduler(request: Request) -> LwdEdgeScheduler:
@@ -215,3 +220,44 @@ def test_first_output_that_finishes_keeps_prefix_stats(
     assert finished == {request.client_index: {request.request_id}}
     scheduler.finish_requests.assert_called_once()
     assert scheduler._lwd_prefix_hits == {}
+    assert scheduler._lwd_settle_cause[request.request_id][0] == "finish"
+
+
+def test_stripped_dead_steps_log_by_settle_cause(lwd_records) -> None:
+    scheduler = _prefix_scheduler()
+    scheduler._lwd_route = {}
+    scheduler.requests = {}
+    scheduler.unembed_notify_queue = deque()
+    scheduler._lwd_skip_down_seqno = lambda *_args: None
+
+    cases = (
+        ("finish", logging.INFO, "strip trailing alignment row"),
+        ("abort", logging.WARNING, "strip dead-request step"),
+        ("stale", logging.ERROR, "unexpected settle causes"),
+    )
+    for cause, level, message in cases:
+        request_id = f"{cause}-req"
+        scheduler._lwd_settle_cause[request_id] = (cause, 0.0)
+        scheduler.unembed_notify_queue.append(
+            (
+                LwdConnectionId(0, 0, 0),
+                LwdC2eNotify(
+                    hidden_num_elements=1,
+                    top_id_ths=[[0]],
+                    num_accepted_tokens=[0],
+                    req_ids=[request_id],
+                    down_seqno=0,
+                ),
+            )
+        )
+        lwd_records.clear()
+
+        assert scheduler._lwd_schedule_unembed().lwd_batch is not None
+
+        matching = [
+            record
+            for record in lwd_records
+            if message in record.getMessage() and request_id in record.getMessage()
+        ]
+        assert matching
+        assert matching[-1].levelno == level
