@@ -422,19 +422,37 @@ def test_lifecycle_builds_only_the_selected_dp() -> None:
     assert membership.ready("cloud-a", 3)
 
 
-def test_lifecycle_retries_a_failed_build_with_the_same_session() -> None:
-    _, driver, lifecycle = _lifecycle()
+def test_lifecycle_rolls_back_a_failed_build_and_uses_a_new_session() -> None:
+    membership, driver, lifecycle = _lifecycle()
     descriptor = _membership(0).to_descriptor("cloud-a", 0)
     key = lwd_protocol.LwdConnectionKey("edge-a", "cloud-a", 0)
     driver.fail_connect = True
 
     with pytest.raises(RuntimeError, match="injected connect failure"):
         lifecycle.connect(key, descriptor)
+    assert driver.released == [0.0]
+    assert membership.view("cloud-a", 0) is None
+
     view = lifecycle.connect(key, descriptor)
 
-    assert driver.prepared[0][1].session == view.session
+    assert driver.prepared[0][1].session != view.session
     assert driver.prepared[1][1].session == view.session
-    assert driver.connected[0][1].session == view.session
+    assert driver.connected[0][1].session != view.session
+    assert driver.connected[1][1].session == view.session
+
+
+def test_failed_build_completes_local_rollback_when_remote_down_is_lost() -> None:
+    _, driver, lifecycle = _lifecycle()
+    descriptor = _membership(0).to_descriptor("cloud-a", 0)
+    key = lwd_protocol.LwdConnectionKey("edge-a", "cloud-a", 0)
+    driver.fail_connect = True
+    driver.fail_remote_release = True
+
+    with pytest.raises(RuntimeError, match="injected connect failure"):
+        lifecycle.connect(key, descriptor)
+
+    assert driver.released == [0.0]
+    assert lifecycle._views == {}
 
 
 def test_lifecycle_completes_local_release_when_remote_down_is_lost() -> None:
@@ -525,6 +543,50 @@ def test_real_driver_completes_selected_dp_ready_and_lru_release() -> None:
 
         assert runtime.released == [first]
         assert len(runtime.host_opened) == 2
+        await pool.close()
+
+    asyncio.run(exercise())
+    connector.close()
+
+
+def test_real_driver_rolls_back_pending_params_and_recovers_with_new_session() -> None:
+    runtime = _Runtime()
+    connector: Any = None
+    deliver_params = False
+
+    def submit(command: Any) -> None:
+        assert connector is not None
+        connector.handle(command)
+        if command.operation == "connect" and deliver_params:
+            connector.note_cloud_params(command.key)
+
+    def post_json(
+        addr: str, port: int, path: str, payload: dict[str, Any], timeout: float
+    ) -> dict[str, str]:
+        status = "PRECONNECTING" if "prepare" in path else "DOWN"
+        return {"status": status, "session": payload["session"]}
+
+    async def exercise() -> None:
+        nonlocal connector, deliver_params
+        connector, pool = lwd_create_on_demand_pool(
+            runtime=runtime,
+            submit=submit,
+            edge_name="edge-a",
+            http_timeout_s=1.0,
+            handshake_timeout_s=0.01,
+            post_json=post_json,
+        )
+        with pytest.raises(TimeoutError):
+            await pool.ensure_link("cloud-a", 3, _membership(3))
+
+        key = lwd_protocol.LwdConnectionKey("edge-a", "cloud-a", 3)
+        assert runtime.released == [key]
+        assert connector.pending == ()
+        assert pool.ready_keys == ()
+
+        deliver_params = True
+        assert await pool.ensure_link("cloud-a", 3, _membership(3)) == key
+        assert pool.ready_keys == (("cloud-a", 3),)
         await pool.close()
 
     asyncio.run(exercise())

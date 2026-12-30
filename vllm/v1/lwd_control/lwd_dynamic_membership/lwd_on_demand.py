@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 
 from .lwd_connection_pool import LwdOnDemandConnectionPool
 from .lwd_discovery import LwdJsonPoster, lwd_post_json
@@ -17,7 +18,12 @@ from .lwd_edge_driver import (
 from .lwd_edge_driver import (
     LwdEdgeConnectionDriver as LwdEdgeDriver,
 )
-from .lwd_protocol import LwdCloudDescriptor, LwdConnectionKey, LwdPrepareRequest
+from .lwd_protocol import (
+    LwdCloudDescriptor,
+    LwdConnectionKey,
+    LwdPrepareRequest,
+    LwdRemoteReleaseError,
+)
 from .lwd_sessions import LwdEdgeMembership, LwdEdgeView
 
 
@@ -49,11 +55,21 @@ class LwdOnDemandEdgeLifecycle:
             session=view.session,
             capability_digest=descriptor.capability_digest,
         )
-        self._driver.prepare(descriptor, request)
-        self._driver.connect(key, request)
-        self._membership.mark_dp_ready(view, key.dp_idx)
-        self._driver.on_ready(view)
-        return view
+        prepared = False
+        try:
+            self._driver.prepare(descriptor, request)
+            prepared = True
+            self._driver.connect(key, request)
+            self._membership.mark_dp_ready(view, key.dp_idx)
+            self._driver.on_ready(view)
+            return view
+        except Exception:
+            if prepared:
+                with suppress(LwdRemoteReleaseError):
+                    self.release(view, drain_timeout_s=0.0)
+            else:
+                self._complete_release(key, view)
+            raise
 
     def release(self, view: LwdEdgeView, *, drain_timeout_s: float) -> None:
         key = view.descriptor.connection_keys(self._membership.edge_name)[0]
