@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Cloud adopts the edge's owner epoch from the first Range after registration."""
+"""Cloud adopts the edge's owner epoch from Range notifications."""
 
 from __future__ import annotations
 
@@ -123,16 +123,81 @@ def test_stale_range_before_latest_registration_does_not_calibrate(
     assert synced == []
 
 
-def test_epoch_calibration_is_one_shot_per_registration(monkeypatch: Any) -> None:
+def test_epoch_calibration_allows_monotonic_upgrade_without_registration(
+    monkeypatch: Any,
+) -> None:
+    engine = _engine()
+    synced: list[LwdConnectionId] = []
+    restarted: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        engine,
+        "_lwd_sync_connection_owner_epoch",
+        lambda connection: synced.append(connection) or True,
+    )
+    monkeypatch.setattr(
+        engine,
+        "_lwd_start_negotiation_waiter",
+        lambda request_id, nonce: restarted.append((request_id, nonce)),
+    )
+    engine._lwd_handle_edge_message(PEER_A, _range(), LwdExtra())
+    assert engine._lwd_connection_epochs[CONNECTION_A] == 0
+
+    # A local edge epoch reset does not emit a new registration.
+    engine._lwd_ledger.request_routes["e0-r2"] = PEER_A
+    engine._lwd_ledger.request_epochs["e0-r2"] = 0
+    engine._lwd_request_deadlines["e0-r2"] = (200.0, 9, 0)
+    engine._lwd_negotiation_waiters["e0-r2"] = SimpleNamespace(
+        prefix_nonce=9, connection=CONNECTION_A, owner_epoch=0
+    )
+    engine._lwd_handle_edge_message(
+        PEER_A, _range(request_id="r2", owner_epoch=1), LwdExtra()
+    )
+
+    assert engine._lwd_connection_epochs[CONNECTION_A] == 1
+    assert engine._lwd_ledger.request_epochs["e0-r2"] == 1
+    assert engine._lwd_request_deadlines["e0-r2"][2] == 1
+    assert CONNECTION_A not in engine._lwd_awaiting_edge_epoch
+    assert synced == [CONNECTION_A, CONNECTION_A]
+    assert restarted == [("e0-r2", 9)]
+
+
+def test_higher_epoch_with_a_stale_request_does_not_calibrate(
+    monkeypatch: Any,
+) -> None:
     engine = _engine()
     monkeypatch.setattr(engine, "_lwd_sync_connection_owner_epoch", lambda _: True)
     engine._lwd_handle_edge_message(PEER_A, _range(), LwdExtra())
     assert engine._lwd_connection_epochs[CONNECTION_A] == 0
 
+    engine._lwd_ledger.request_routes["e0-old"] = PEER_A
+    engine._lwd_ledger.request_epochs["e0-old"] = 1
+    engine._lwd_handle_edge_message(
+        PEER_A, _range(request_id="old", owner_epoch=1), LwdExtra()
+    )
+
+    assert engine._lwd_connection_epochs[CONNECTION_A] == 0
+    assert engine._lwd_ledger.request_epochs["e0-old"] == 1
+
+
+def test_lower_epoch_is_rejected_after_registration_calibration(
+    monkeypatch: Any,
+) -> None:
+    engine = _engine()
+    synced: list[LwdConnectionId] = []
+    monkeypatch.setattr(
+        engine,
+        "_lwd_sync_connection_owner_epoch",
+        lambda connection: synced.append(connection) or True,
+    )
+    engine._lwd_handle_edge_message(PEER_A, _range(owner_epoch=2), LwdExtra())
+    assert CONNECTION_A not in engine._lwd_awaiting_edge_epoch
+
     engine._lwd_ledger.request_routes["e0-r2"] = PEER_A
-    engine._lwd_ledger.request_epochs["e0-r2"] = 0
+    engine._lwd_ledger.request_epochs["e0-r2"] = 2
     engine._lwd_handle_edge_message(
         PEER_A, _range(request_id="r2", owner_epoch=1), LwdExtra()
     )
 
-    assert engine._lwd_connection_epochs[CONNECTION_A] == 0
+    assert engine._lwd_connection_epochs[CONNECTION_A] == 2
+    assert engine._lwd_ledger.request_epochs["e0-r2"] == 2
+    assert synced == []
