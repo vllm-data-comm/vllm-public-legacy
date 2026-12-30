@@ -9,6 +9,7 @@ stepping instead of dying with the frontend.
 
 from __future__ import annotations
 
+from collections import deque
 from types import SimpleNamespace
 
 import pytest
@@ -123,3 +124,24 @@ def test_up_send_submit_error_is_contained_as_transfer_failure() -> None:
     assert exc_info.value.seqnos == [5]
     assert exc_info.value.req_ids is None
     assert execution._lwd_up_send_inflight == {}
+
+
+def test_reset_up_send_state_prevents_reusing_old_connection_watermark() -> None:
+    other = LwdConnectionId(1, 0, 0)
+    execution = object.__new__(LwdEdgeExecutionMixin)
+    execution._lwd_up_send_inflight = {CONNECTION: deque(), other: deque()}
+    execution._lwd_up_send_watermarks = {CONNECTION: 0, other: 7}
+
+    assert execution._lwd_watermarked_output(CONNECTION).lwd_up_send_watermarks == {
+        CONNECTION: 0
+    }
+
+    execution.lwd_reset_up_send_state(CONNECTION)
+
+    assert CONNECTION not in execution._lwd_up_send_inflight
+    assert CONNECTION not in execution._lwd_up_send_watermarks
+    assert execution._lwd_watermarked_output(CONNECTION).lwd_up_send_watermarks == {
+        CONNECTION: -1
+    }
+    assert other in execution._lwd_up_send_inflight
+    assert execution._lwd_up_send_watermarks == {other: 7}
