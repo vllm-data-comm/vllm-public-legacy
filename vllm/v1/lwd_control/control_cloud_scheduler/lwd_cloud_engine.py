@@ -618,22 +618,26 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         owner_epoch: int,
         request_ids: Iterable[str],
     ) -> bool:
-        """Calibrate the connection epoch from the first Range after registration.
+        """Calibrate the connection owner epoch from Range notifications.
 
         Each edge registration can produce a different number of cloud-side
         restarts (for example, an old pending control link registers just before
         an in-progress release removes it, then the replacement link registers
         again).  The edge's Range is the first place its local owner epoch is
-        observable.  Adopt that value only when its request generation belongs
-        to the latest registration; stale Range traffic must still be rejected.
+        observable.  The first Range after registration may adopt any epoch
+        because a fresh edge process starts from zero.  Once calibrated, only
+        monotonic increases for the current request generation are accepted;
+        stale Range traffic must still be rejected.
         """
         awaiting = getattr(self, "_lwd_awaiting_edge_epoch", None)
-        if not awaiting or connection not in awaiting:
-            return False
+        if awaiting is None:
+            awaiting = set()
         current = self._lwd_connection_epochs.get(connection, 0)
         if owner_epoch == current:
             awaiting.discard(connection)
             return True
+        if connection not in awaiting and owner_epoch < current:
+            return False
         request_ids = tuple(request_ids)
         if not request_ids:
             return False
@@ -651,7 +655,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         awaiting.discard(connection)
         lwd_logger.warning(
             "[LWD][cloud] adopted edge owner epoch conn=%s cloud_epoch=%d "
-            "edge_epoch=%d from latest edge registration",
+            "edge_epoch=%d",
             connection,
             current,
             owner_epoch,
@@ -2882,8 +2886,20 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                             self._lwd_ledger.request_routes.get(request_id)
                             or self._lwd_ledger.retired_routes.get(request_id)
                             for request_id in notify.req_ids
-                        }
-                        if len(peers) != 1 or None in peers:
+                        } - {None}
+                        if not peers:
+                            # Teardown race: the connection was released and
+                            # its routes were wiped while this C2E batch was
+                            # still pending. The edge drops unknown rows, so
+                            # there is nothing left to deliver.
+                            lwd_logger.error(
+                                "[LWD] dropping C2E notify for released connection: "
+                                "reqs=%s",
+                                list(notify.req_ids),
+                            )
+                            contained_ids.extend(notify.req_ids)
+                            continue
+                        if len(peers) != 1:
                             raise RuntimeError(
                                 "C2E requests have no single known source"
                             )

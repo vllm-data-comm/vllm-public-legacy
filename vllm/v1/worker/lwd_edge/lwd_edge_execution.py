@@ -200,6 +200,11 @@ class LwdEdgeExecutionMixin:
             min_capacity=8192,
         ).stage_to_device(flat_token_ids, len(flat_token_ids))
 
+    def lwd_reset_up_send_state(self, connection: ConnectionId) -> None:
+        """Drop UP send bookkeeping when a rebuilt connection restarts at seqno 0."""
+        self._lwd_up_send_inflight.pop(connection, None)
+        self._lwd_up_send_watermarks.pop(connection, None)
+
     def _lwd_submit_up_send(self, request: LwdTransferRequest) -> None:
         assert self.worker is not None
         if request.seqno is None:

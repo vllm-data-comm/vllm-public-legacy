@@ -295,3 +295,50 @@ def test_dead_peer_expiry_preserves_late_add_fences_and_other_edges(
     assert target not in ledger.request_seqnos
     assert ledger.retired_pending_add[target] == 7
     assert [notify.req_ids for notify in engine.scheduler.pending_c2e] == [[survivor]]
+
+
+def test_adapter_remove_connection_cleans_up_after_worker_rpc_error() -> None:
+    link, _, _ = load_link_modules()
+    engine = _Engine([None, True])
+    adapter = lwd_cloud_adapter.LwdCloudEngineAdapter(engine)
+    request = prepare(descriptor())
+    key = adapter.key(request)
+    connection = engine._lwd_dynamic_connection("edge-a").connection_id
+    peer = link.LwdPeer("edge-a", 0)
+    ledger = engine._lwd_ledger
+    ledger.retired_routes["old-request"] = peer
+    ledger.latest_seqnos[connection] = 3
+    ledger.failed_connections.add(connection)
+    engine._lwd_seen_connections.add(connection)
+    engine._lwd_edges.add(peer)
+
+    class _ShuttingMq:
+        def __init__(self) -> None:
+            self.shutdown_calls = 0
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    hint_mq = _ShuttingMq()
+    done_mq = _ShuttingMq()
+    engine._lwd_hint_mqs[connection] = hint_mq
+    engine._lwd_done_mqs[connection] = done_mq
+
+    def fail_remove(method: str, args: tuple[Any, ...]) -> list[Any]:
+        engine.model_executor.calls.append((method, args))
+        raise RuntimeError("worker remove RPC failed")
+
+    engine.model_executor.collective_rpc = fail_remove
+
+    adapter.remove_connection(key)
+
+    assert engine.model_executor.calls == [
+        ("lwd_remove_runtime_connection", (connection,))
+    ]
+    assert hint_mq.shutdown_calls == 1
+    assert done_mq.shutdown_calls == 1
+    assert ledger.retired_routes == {}
+    assert connection not in ledger.latest_seqnos
+    assert connection not in ledger.failed_connections
+    assert connection not in engine._lwd_seen_connections
+    assert engine._lwd_edges == set()
