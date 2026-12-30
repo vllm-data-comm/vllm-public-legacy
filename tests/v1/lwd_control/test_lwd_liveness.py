@@ -26,7 +26,7 @@ from vllm.config.lwd.topology import LwdConnectionId
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_engine import (
     LwdCloudEngineCore,
 )
-from vllm.v1.lwd_control.control_edge_scheduler import lwd_heartbeat
+from vllm.v1.lwd_control.control_edge_scheduler import lwd_edge_engine, lwd_heartbeat
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
     LwdEdgeEngineCore,
 )
@@ -38,6 +38,7 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_heartbeat import (
     LwdHeartbeatMonitor,
 )
 from vllm.v1.lwd_control.lwd_comm import lwd_restart_hooks as hooks_module
+from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdCloudHeartbeat,
     LwdExtra,
@@ -45,6 +46,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     lwd_decode_cloud_to_edge,
     lwd_encode_message,
 )
+from vllm.v1.lwd_control.lwd_comm.lwd_seqno_recovery import LwdSeqnoRecovery
 
 CONNECTION = LwdConnectionId(0, 0, 0)
 CONNECTION_E1 = LwdConnectionId(1, 1, 0)
@@ -874,3 +876,59 @@ def test_skipped_abort_notify_is_counted_per_silent_connection(
     messages = [record.getMessage() for record in lwd_records]
     assert any("abort notify skipped req=e0-r1 nonce=5" in m for m in messages)
     assert any("(skipped=2)" in m for m in messages)
+
+
+def test_retiring_a_connection_keeps_the_down_seqno_baseline() -> None:
+    recovery = LwdSeqnoRecovery(
+        "lwd_down",
+        lambda *_args: None,
+        lambda *_args: None,
+        lambda *_args: None,
+    )
+    try:
+        for seqno in range(400):
+            assert recovery.accept(CONNECTION, seqno, seqno) == [seqno]
+        engine: Any = object.__new__(LwdEdgeEngineCore)
+        engine._lwd_skipped_abort_notifies = {}
+        engine._lwd_range_metadata = {}
+        engine._lwd_down_recovery = recovery
+        engine.scheduler = SimpleNamespace(
+            requests={},
+            unembed_notify_queue=deque(),
+            _lwd_dp_of_settling=lambda _request_id: None,
+        )
+
+        engine._lwd_retire_connection(CONNECTION, 0)
+
+        assert recovery.accept(CONNECTION, 400, "payload") == ["payload"]
+    finally:
+        recovery.close()
+
+
+def test_new_peer_registration_resets_the_down_seqno_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recovery = LwdSeqnoRecovery(
+        "lwd_down",
+        lambda *_args: None,
+        lambda *_args: None,
+        lambda *_args: None,
+    )
+    try:
+        for seqno in range(400):
+            assert recovery.accept(CONNECTION, seqno, seqno) == [seqno]
+        engine: Any = object.__new__(LwdEdgeEngineCore)
+        engine._lwd_down_recovery = recovery
+        engine._lwd_connection_sessions = {}
+        engine._lwd_connection_of = lambda _peer: CONNECTION
+        monkeypatch.setattr(
+            lwd_edge_engine, "lwd_register_scramble_peer", lambda *_, **__: None
+        )
+
+        engine._lwd_handle_peer_registered(
+            LwdPeer(0, 0), session_id="session", boot_id="boot"
+        )
+
+        assert recovery.accept(CONNECTION, 0, "new-stream") == ["new-stream"]
+    finally:
+        recovery.close()
